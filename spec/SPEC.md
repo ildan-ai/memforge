@@ -116,7 +116,7 @@ A 2.0 memory file carries three families of frontmatter keys.
 
 `generated` and `verified` are not written.
 
-**MemForge keys, the source of truth.** Every 1.0 key except the three below moves under the `x-memforge-` prefix, with underscores replaced by hyphens and values unchanged: `x-memforge-name`, `x-memforge-uid`, `x-memforge-tier`, `x-memforge-owner`, `x-memforge-created`, `x-memforge-updated`, `x-memforge-last-reviewed`, `x-memforge-status`, `x-memforge-superseded-by`, `x-memforge-supersedes`, `x-memforge-aliases`, `x-memforge-pinned`, `x-memforge-triggers`, `x-memforge-always`, `x-memforge-do-not-inject`, `x-memforge-dynamic-supplement`, `x-memforge-references-global`, `x-memforge-referenced-by-global`, `x-memforge-decision-topic`, `x-memforge-replaces`, `x-memforge-topic-aliases`, `x-memforge-ever-multi-member`, `x-memforge-agent-session`, `x-memforge-on-behalf-of`. Every rule in this spec that names a 1.0 key applies to its prefixed form.
+**MemForge keys, the source of truth.** Every 1.0 key except those listed under "Keys that stay bare" below moves under the `x-memforge-` prefix, with underscores replaced by hyphens and values unchanged: `x-memforge-name`, `x-memforge-uid`, `x-memforge-tier`, `x-memforge-owner`, `x-memforge-created`, `x-memforge-updated`, `x-memforge-last-reviewed`, `x-memforge-status`, `x-memforge-superseded-by`, `x-memforge-supersedes`, `x-memforge-aliases`, `x-memforge-pinned`, `x-memforge-triggers`, `x-memforge-always`, `x-memforge-do-not-inject`, `x-memforge-dynamic-supplement`, `x-memforge-references-global`, `x-memforge-referenced-by-global`, `x-memforge-decision-topic`, `x-memforge-replaces`, `x-memforge-topic-aliases`, `x-memforge-ever-multi-member`, `x-memforge-agent-session`, `x-memforge-on-behalf-of`. Every rule in this spec that names a 1.0 key applies to its prefixed form.
 
 **Keys that stay bare.**
 - `sensitivity` and `access` are written both bare and as `x-memforge-sensitivity` and `x-memforge-access`, with equal values. The bare form lets a reader that knows only 1.0 read the label correctly. Without it, such a reader would treat an absent `sensitivity` as `internal` (§"Sensitivity classification").
@@ -251,7 +251,7 @@ Pointer-hook status flags ("DROPPED", "PENDING", etc. in MEMORY.md hook lines) a
 
 **v0.4.0 status enumeration enforcement.** The valid `status` values are exactly the six listed above: `active`, `proposed`, `gated`, `superseded`, `dropped`, `archived`. Any other value (including empty string, typos, or unratified future-extension values) is a HEAD-pure audit BLOCKER. Adapters MUST reject writes with invalid status at write-time.
 
-**Archive folder (v2.0.0+).** The 1.0 `archive/` folder is named `.archive/`. A folder whose name starts with `.` is outside an OKF bundle (OKF §3.2), so archived memories stay out of OKF consumers as they stayed out of `MEMORY.md`. For one minor release, readers MUST accept both names. A link or `superseded_by` that resolves into `.archive/` is written as plain label text in the bundle.
+**Archive folder (v2.0.0+).** The 1.0 `archive/` folder is named `.archive/`. A folder whose name starts with `.` is outside an OKF bundle (OKF §3.2), so archived memories stay out of OKF consumers as they stayed out of `MEMORY.md`. For one minor release, readers MUST accept both names. A link that resolves into `.archive/` is written as plain label text in the bundle. A `superseded_by` whose replacement is in `.archive/` is left out of the OKF projection, as the projection table says.
 
 **Live set for multi-agent concurrency.** For the purposes of competing-claim grouping (see §"Multi-agent concurrency"), memories with `status ∈ {active, proposed, gated}` are *live*. Memories with `status ∈ {superseded, dropped, archived}` exit the live set. The live-set partition is normative and used by the reader-side competing-claim contract.
 
@@ -283,7 +283,7 @@ Sensitivity is metadata, not access control. Adapters MAY honor it (for example 
 
 Sensitivity is the memory author's declaration at the time of writing. Tooling MAY suggest upgrades but MUST NOT downgrade automatically.
 
-**Bare mirror (v2.0.0+, pending release).** `sensitivity` and `access` are written both bare and prefixed (§"OKF bundle profile (v2.0.0+, pending release)"). Audit reports BLOCKER `label_mirror_mismatch` when either form is missing or the two disagree.
+**Bare mirror (v2.0.0+, pending release).** `sensitivity` and `access` are written both bare and prefixed (§"OKF bundle profile (v2.0.0+, pending release)"). Audit reports BLOCKER `label_mirror_mismatch` when one form of `sensitivity` is missing, or when the two forms of either key disagree. `access` may be absent in both forms; one form present without the other is a mismatch.
 
 ### Sensitivity enforcement (v0.4.0+)
 
@@ -919,7 +919,7 @@ Until a folder migrates, a 2.0 implementation writes 1.0-form files to it and ke
 ### Steps (normative post-conditions)
 
 1. **Preflight**, read-only. It passes when:
-   - audit reports no BLOCKER;
+   - audit reports no BLOCKER under the 1.x rules (a 1.x folder is not yet expected to meet invariants 29 to 31, which the migration's own verify step checks);
    - the DLP cross-check passes;
    - no reserved or case-colliding names exist;
    - no `access_label_conflict` exists.
@@ -945,6 +945,10 @@ Until a folder migrates, a 2.0 implementation writes 1.0-form files to it and ke
    - A summary of counts by kind of change, naming no memory, is written to `.memforge/migration-2.0.txt`.
    - The mapping of links converted to plain text is kept, never committed, in `.memforge/migration-2.0-links.json`, until a revert or until 30 days pass.
    - For 24 hours, interactive commands report the migration on the standard error stream. Hook and recall output MUST NOT carry the notice.
+
+### Implementation surface (informative)
+
+The reference CLI exposes these operations as `memforge migrate` (with `--dry-run` to show the plan and change nothing, and `--revert` to run the revert operation) and `memforge export --okf --to <folder>` (with `--tier`). Other implementations MAY expose them differently; conformance is judged by the post-conditions, not by the command line.
 
 ### Revert
 
@@ -1062,7 +1066,7 @@ A MemForge folder is well-formed if, and only if:
 28. (v0.8.0+) **A rollup README reaches every sibling it hides.** For every rollup subfolder that contains a `README.md`, each sibling `.md` file in that subfolder (excluding `README.md` itself) MUST be referenced by at least one POINTER in that `README.md`, and every pointer in that `README.md` MUST resolve to a `.md` file that exists somewhere in the folder. A POINTER, for this invariant, is exactly one of two forms and nothing else: a wikilink `[[slug]]` (optionally `[[slug|label]]` or `[[slug#anchor]]`), resolving to `slug.md`; or a markdown inline link whose target ends in `.md`, `](path.md)` (optionally `](./path.md)` or with a trailing `#anchor`), resolving to that path's basename. The set is CLOSED so the check is deterministic and portable: any other textual mention of a filename, including a backticked bare filename in prose, is NOT a pointer and an implementation MUST NOT count it as one. Within those two forms an implementation MUST NOT require a particular list marker or line position, because a numbered-prose entry carrying an inline link is as valid as a bulleted one. An external URL that happens to end in `.md` is not a folder-relative pointer and is excluded. Pointers are read from PROSE ONLY: text inside a fenced code block, an inline code span, or an HTML comment MUST be excluded before extraction, in both directions. A link shown as a documentation example, or one left in a commented-out note, is not a membership claim, and leaving that unstated would let two conforming implementations disagree on the same folder. This closes the reachability hole left by invariants 7 and 8: those govern `MEMORY.md`, and by §"Rollup subfolders" item 4 a detail file is deliberately NOT pointed to from `MEMORY.md`, so the rollup `README.md` is a detail file's ONLY path to a reader. A README that omits a sibling makes that memory exactly as unreachable as a subfolder with no README at all, which the folder layout ("README.md, Required when subfolder exists") already treats as malformed. Conformance is decided by comparing the pointer SET against the sibling SET in both directions, never by comparing counts: a duplicate pointer alongside an omission yields equal counts while a memory is still lost. A pointer resolving to a file in a DIFFERENT subfolder, or at folder root, is a legitimate cross-reference and satisfies the resolvability direction; it does NOT satisfy the coverage direction for any sibling. Applies only where a rollup `README.md` is present.
 
 29. (v2.0.0+) The folder is a conformant OKF v0.3 bundle: OKF §11.1, reserved names, no case collisions, and a root `index.md` carrying `okf_version`.
-30. (v2.0.0+) `sensitivity` and `access` mirrors are present and equal (`label_mirror_mismatch`), and no `access_label_conflict` exists.
+30. (v2.0.0+) `sensitivity` is present in both forms and equal; `access` is either absent in both forms or present in both and equal (`label_mirror_mismatch`); and no `access_label_conflict` exists.
 31. (v2.0.0+) Every OKF projection key equals the value the projection computes from the MemForge keys. A mismatch is WARN `projection_drift`; a conforming writer repairs it on the next write.
 <!-- markdownlint-enable MD029 -->
 

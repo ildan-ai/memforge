@@ -75,4 +75,4 @@ Use 2.0 or the 1.0.x release to audit a store after a revert. Plain 1.0.0 doesn'
 
 It reads your labels correctly, thanks to the bare `sensitivity` and `access`. It doesn't understand the rest of the 2.0 format, and its audit isn't supported on a 2.0 store. Upgrade to 2.0, or to the 1.0.x recognition release, which is defined in the spec. It recognizes 2.0 stores and refuses to write to them.
 
-Read the "OKF bundle profile", "Migration operation" and "Export operation" sections of [the spec](../spec/SPEC.md) for the exact rules.
+Read the "OKF bundle profile", "Migration operation" and "Export operation" sections of [the spec](../spec/SPEC.md) for the exact rules. The commands above are the reference CLI's; the spec defines the operations they run.
