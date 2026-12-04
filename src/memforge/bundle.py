@@ -21,7 +21,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 try:
     import yaml
@@ -795,6 +795,272 @@ def _preserve_unchanged(yaml_text: str, original: str, fm: dict[str, Any]) -> st
         rendered[new[0]:new[1]] = source[old[0]:old[1]]
         yaml_text = "\n".join(rendered)
     return yaml_text
+
+
+class ProtectedKeyError(ValueError):
+    """Raised when a write attempts to deliberately remove a protected key
+    by setting its prefixed form to ``None`` (writer rule 3).
+
+    Protected keys are:
+    - ``x-memforge-sensitivity`` and ``x-memforge-access``;
+    - the prefixed form of every key in ``frontmatter.NON_DERIVABLE_FIELDS``;
+    - the prefixed form of every key in ``LIFECYCLE_KEYS``.
+    """
+
+
+def _prefixed_nonderivable() -> frozenset[str]:
+    """The prefixed forms of the non-derivable fields from frontmatter."""
+    return frozenset(PREFIX + name for name in frontmatter.NON_DERIVABLE_FIELDS)
+
+
+def _prefixed_lifecycle() -> frozenset[str]:
+    """The prefixed forms of the lifecycle keys."""
+    return frozenset(PREFIXED_KEYS[name] for name in LIFECYCLE_KEYS)
+
+
+_PROTECTED_PREFIXED: frozenset[str] = frozenset(
+    {PREFIX + "sensitivity", PREFIX + "access"}
+    | _prefixed_nonderivable()
+    | _prefixed_lifecycle()
+)
+
+#: Bare labels that may not be set to None — same protection as their prefixed
+#: forms (writer rule 3).
+_PROTECTED_BARE_LABELS: frozenset[str] = frozenset({"sensitivity", "access"})
+
+
+def _is_null_protected(key: str, value: Any) -> bool:
+    """True when *key* with a *value* of None would violate writer rule 3."""
+    if value is not None:
+        return False
+    return key in _PROTECTED_PREFIXED or key in _PROTECTED_BARE_LABELS
+
+
+def restore_dropped(
+    new_fm: dict[str, Any],
+    committed_fm: dict[str, Any] | None,
+    *,
+    write_date: str,
+    new_uid: Callable[[], str],
+) -> dict[str, Any]:
+    """Writer rule 3: restore dropped ``x-memforge-`` keys from the last
+    committed version.
+
+    Parameters
+    ----------
+    new_fm:
+        The frontmatter the writer proposes.
+    committed_fm:
+        The frontmatter of the same file as committed at HEAD, or ``None``
+        when the file is new (not yet committed).
+    write_date:
+        ISO-8601 date string to set as ``x-memforge-updated``.
+    new_uid:
+        Callable returning a new uid string, used only when the name changes.
+
+    Returns the frontmatter to write (does not mutate the inputs).
+
+    Raises
+    ------
+    ProtectedKeyError
+        When a deliberately removed key (set to ``None``) is protected.
+    """
+    # Build a shallow copy so we never mutate the input.
+    result = dict(new_fm)
+
+    # -- Name change: new memory with uid, inherited labels only ------------
+    # Check before any restoration: a name change is a fork, not an edit.
+    # Read the old and new name from either the prefixed (x-memforge-name)
+    # or the bare (name) form (writer rule 3: a 1.0-form committed file has
+    # bare keys only).
+    if committed_fm is not None:
+        old_name = committed_fm.get(PREFIXED_KEYS["name"])
+        if old_name is None:
+            old_name = committed_fm.get("name")
+        new_name = new_fm.get(PREFIXED_KEYS["name"])
+        if new_name is None:
+            new_name = new_fm.get("name")
+    else:
+        old_name = new_name = None
+
+    if committed_fm is not None and old_name is not None and new_name is not None and old_name != new_name:
+        # Reject null-protected keys before proceeding (defensive).
+        for key, value in list(result.items()):
+            if _is_null_protected(key, value):
+                raise ProtectedKeyError(
+                    f"cannot remove protected key {key!r} by setting it to null"
+                )
+
+        # Remove keys set to None from the result (for non-protected keys).
+        result = {k: v for k, v in result.items() if v is not None}
+
+        # New memory: new uid, inherited sensitivity/access only.
+        result[PREFIXED_KEYS["uid"]] = new_uid()
+
+        # Inherit sensitivity/access from committed where new has neither form.
+        # Read from committed's prefixed form first, else its bare form
+        # (a 1.0-form committed file has bare keys only).
+        for bare_key, prefixed_key in (("sensitivity", PREFIX + "sensitivity"),
+                                       ("access", PREFIX + "access")):
+            committed_val = committed_fm.get(prefixed_key)
+            if committed_val is None:
+                committed_val = committed_fm.get(bare_key)
+            if committed_val is not None:
+                has_bare = bare_key in new_fm
+                has_prefixed = prefixed_key in new_fm
+                if not has_bare and not has_prefixed:
+                    result[prefixed_key] = committed_val
+
+        result[PREFIXED_KEYS["updated"]] = write_date
+        return result
+
+    # -- Deliberate removal (null) ------------------------------------------
+    for key, value in list(result.items()):
+        if _is_null_protected(key, value):
+            raise ProtectedKeyError(
+                f"cannot remove protected key {key!r} by setting it to null"
+            )
+
+    # Remove keys set to None from the result.
+    result = {k: v for k, v in result.items() if v is not None}
+
+    # -- Restore dropped prefixed keys (rule 3) -----------------------------
+    # Every x-memforge- key present in committed_fm and absent from new_fm
+    # is copied in, except x-memforge-updated.
+    if committed_fm is not None:
+        for key, value in committed_fm.items():
+            if not key.startswith(PREFIX):
+                continue
+            if key == PREFIXED_KEYS["updated"]:
+                continue
+            if key not in new_fm:
+                # Only copy when the key was not already in new_fm at all
+                # (a deliberate null was already handled above; that key
+                # IS in new_fm with value None, so it is not "absent").
+                result[key] = value
+
+    # -- x-memforge-updated always set --------------------------------------
+    result[PREFIXED_KEYS["updated"]] = write_date
+
+    return result
+
+
+def _competing_bodies(bodies: list[str]) -> bool:
+    """True when at least two body texts differ (exact comparison)."""
+    unique = set(bodies)
+    return len(unique) >= 2
+
+
+def competing_claim_topics(
+    results: Iterable[tuple[ReadResult, str]],
+) -> frozenset[str]:
+    """Topics whose members project ``draft`` under writer rule 5.
+
+    Takes an iterable of ``(ReadResult, body: str)`` pairs.
+
+    A competing-claim pair is two live members of the same group whose bodies
+    differ after stripping trailing whitespace from each line and
+    leading/trailing blank lines.  A group qualifies when it has at least two
+    live members with at least two distinct bodies.
+
+    Groups include mutual topic aliases (reader-side contract item 1): an
+    anchor is a group's unique ``active`` member; anchor A's ``topic_aliases``
+    listing B and anchor B's listing A merge groups A and B; one-sided aliases
+    do not merge.
+
+    Returns the canonical topic (the slug from ``decision_topic``) of each
+    qualifying group, plus every alias topic merged into it, so every member's
+    projection can be found by its own topic.
+
+    Unreadable results and invalid slugs are skipped.
+    Snoozes do not matter here (rule 5: draft "whether or not it is snoozed").
+    """
+    from memforge.cli._concurrency_audit import _is_valid_slug
+
+    LIVE = frozenset({"active", "proposed", "gated"})
+
+    # Collect live members in one pass: topic -> [(body, status, aliases)]
+    members: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for r, body in results:
+        if r.unreadable:
+            continue
+        topic = r.values.get("decision_topic")
+        if not isinstance(topic, str) or not topic:
+            continue
+        if not _is_valid_slug(topic):
+            continue
+        status = r.values.get("status", "active")
+        if status not in LIVE:
+            continue
+        aliases = r.values.get("topic_aliases")
+        if not isinstance(aliases, list):
+            aliases = []
+        members.setdefault(topic, []).append((body, status, aliases))
+
+    # -- Mutual alias merging ------------------------------------------------
+    # Build mutual-alias edges between topics where each anchor lists the
+    # other.  An anchor is the unique "active" member of its topic group.
+    alias_adj: dict[str, set[str]] = {}
+    for topic, entries in members.items():
+        # Find the unique active member (the anchor) for this topic.
+        active_entries = [(b, a) for b, s, a in entries if s == "active"]
+        if len(active_entries) != 1:
+            continue  # no unique anchor
+        _, anchor_aliases = active_entries[0]
+        for alias in anchor_aliases:
+            if not isinstance(alias, str) or not _is_valid_slug(alias):
+                continue
+            # Mutual check: does the alias topic also have a unique active
+            # member that lists us back?
+            alias_entries = members.get(alias)
+            if alias_entries is None:
+                continue
+            alias_active = [(b, a) for b, s, a in alias_entries if s == "active"]
+            if len(alias_active) != 1:
+                continue
+            _, alias_anchor_aliases = alias_active[0]
+            if topic in alias_anchor_aliases:
+                alias_adj.setdefault(topic, set()).add(alias)
+                alias_adj.setdefault(alias, set()).add(topic)
+
+    # Union-find to merge groups connected by mutual aliases.
+    parent: dict[str, str] = {}
+
+    def _find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    all_topics = set(members.keys())
+    for t in all_topics:
+        parent.setdefault(t, t)
+    for a, neighbors in alias_adj.items():
+        for b in neighbors:
+            _union(a, b)
+
+    # Regroup: root -> set of merged topics.
+    merged: dict[str, set[str]] = {}
+    for t in all_topics:
+        root = _find(t)
+        merged.setdefault(root, set()).add(t)
+
+    # Collect bodies for each merged group and check for competing claims.
+    result: set[str] = set()
+    for root, topics in merged.items():
+        bodies: list[str] = []
+        for t in topics:
+            for b, _, _ in members[t]:
+                bodies.append(b)
+        if _competing_bodies(bodies):
+            result.update(topics)
+
+    return frozenset(result)
 
 
 def render_canonical(fm: dict[str, Any], body: str, *, original: str | None = None) -> str:
