@@ -453,3 +453,185 @@ def test_changed_values_are_re_serialized() -> None:
     assert 'title: "New name"' in out
     assert "x-memforge-name: New name" in out
     assert "Old name" not in out
+
+
+def test_single_quoted_value_keeps_original_lines() -> None:
+    original = (
+        "---\n"
+        "x-memforge-owner: 'op erator'   # keep\n"
+        "x-memforge-triggers: >\n"
+        "  folded text\n"
+        "  here\n"
+        "---\n\nbody\n"
+    )
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    # Single-quoted value with comment is kept byte for byte.
+    assert "x-memforge-owner: 'op erator'   # keep\n" in out, repr(out)
+    # Folded block scalar is kept byte for byte.
+    assert "x-memforge-triggers: >\n" in out, repr(out)
+    assert "  folded text\n" in out, repr(out)
+    assert "  here\n" in out, repr(out)
+
+
+def test_literal_block_kept_byte_for_byte() -> None:
+    original = "---\nidentity: |\n  line one\n  line two\n\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert "identity: |\n" in out, repr(out)
+    assert "  line one\n" in out, repr(out)
+    assert "  line two\n" in out, repr(out)
+
+
+def test_folded_block_on_memforge_key_kept_byte_for_byte() -> None:
+    original = (
+        "---\n"
+        "type: user\n"
+        "x-memforge-name: Geek Culture\n"
+        "sensitivity: internal\n"
+        "x-memforge-sensitivity: internal\n"
+        "x-memforge-status: active\n"
+        "x-memforge-triggers: >\n"
+        "  folded text\n"
+        "  here\n"
+        "---\n\nbody\n"
+    )
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert "x-memforge-triggers: >\n" in out, repr(out)
+    assert "  folded text\n" in out, repr(out)
+    assert "  here\n" in out, repr(out)
+
+
+def test_literal_block_on_memforge_key_kept_byte_for_byte() -> None:
+    original = (
+        "---\n"
+        "type: user\n"
+        "x-memforge-name: Geek Culture\n"
+        "sensitivity: internal\n"
+        "x-memforge-sensitivity: internal\n"
+        "x-memforge-status: active\n"
+        "x-memforge-triggers: |\n"
+        "  literal line one\n"
+        "  literal line two\n"
+        "---\n\nbody\n"
+    )
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert "x-memforge-triggers: |\n" in out, repr(out)
+    assert "  literal line one\n" in out, repr(out)
+    assert "  literal line two\n" in out, repr(out)
+
+
+def test_double_quoted_value_kept_byte_for_byte() -> None:
+    original = "---\nx-memforge-owner: \"op erator\"\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert 'x-memforge-owner: "op erator"\n' in out, repr(out)
+
+
+def test_list_of_quoted_strings_kept_byte_for_byte() -> None:
+    original = '---\ntags: ["tag one", "tag two"]\n---\n\nbody\n'
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    # tags is always double-quoted by the writer, and the original has
+    # every item double-quoted too, so the original line is kept.
+    expected = 'tags: ["tag one", "tag two"]\n'
+    assert expected in out, repr(out)
+
+
+def test_unchanged_folded_description_is_re_serialized() -> None:
+    """An unchanged folded block description is re-serialized as double-quoted."""
+    original = "---\ndescription: >\n  a folded\n  description\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    # The original folded block lines are gone; a double-quoted line replaces them.
+    assert 'description: "' in out, repr(out)
+    assert "description: >" not in out, "folded block should not be kept for description"
+    # The value is a single-line double-quoted string.
+    desc_line = [l for l in out.splitlines() if l.startswith("description:")][0]
+    assert desc_line.startswith('description: "')
+
+
+def test_unchanged_literal_title_is_re_serialized() -> None:
+    """An unchanged literal block title is re-serialized as double-quoted."""
+    original = "---\ntitle: |\n  two\n  lines\nx-memforge-name: |\n  two\n  lines\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert 'title: "' in out, repr(out)
+    assert "title: |" not in out
+    title_line = [l for l in out.splitlines() if l.startswith("title:")][0]
+    assert title_line.startswith('title: "')
+    assert "x-memforge-name: |\n" in out, repr(out)
+
+
+def test_unchanged_single_quoted_description_is_re_serialized() -> None:
+    """An unchanged single-quoted description is re-serialized as double-quoted."""
+    original = "---\ndescription: 'x'\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert 'description: "x"\n' in out, repr(out)
+    assert "description: 'x'" not in out
+
+
+def test_unchanged_tags_with_single_quoted_item_is_re_serialized() -> None:
+    """Tags with a single-quoted item are re-serialized as double-quoted."""
+    original = "---\ntags: ['single', \"double\"]\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    # The single-quoted item means not every item is double-quoted -> re-serialized.
+    assert 'tags: ["single", "double"]\n' in out, repr(out)
+    # The original line is replaced.
+    assert "tags: ['single'," not in out
+
+
+def test_unchanged_tags_with_plain_item_is_re_serialized() -> None:
+    """Tags with a plain (unquoted) item are re-serialized as double-quoted."""
+    original = '---\ntags: [plain, "quoted"]\n---\n\nbody\n'
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    # The plain item means not every item is double-quoted -> re-serialized.
+    assert 'tags: ["plain", "quoted"]\n' in out, repr(out)
+    assert "tags: [plain," not in out
+
+
+def test_unchanged_double_quoted_description_keeps_original_line() -> None:
+    """An unchanged double-quoted description keeps its original line."""
+    original = '---\ndescription: "x"\n---\n\nbody\n'
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert 'description: "x"\n' in out, repr(out)
+
+
+def test_plain_yes_still_rewritten_as_true() -> None:
+    original = "---\nx-memforge-pinned: yes\n---\n\nbody\n"
+    fm, body = frontmatter.parse(original)
+    result = read_memory(fm)
+    okf = project_okf(result, superseded_by_path=None, competing_claim=False)
+    out = render_canonical(canonical_frontmatter(result, okf), body, original=original)
+    assert "x-memforge-pinned: true\n" in out, repr(out)
+    assert "yes" not in out

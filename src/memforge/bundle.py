@@ -661,32 +661,106 @@ def _core_1_2(text: str) -> Any:
     return text
 
 
-def _value_token(source_line: str) -> str:
-    """The value text after `key:` on a block mapping line, comment stripped.
-
-    A quoted token may contain ` #` as text, so only plain tokens are
-    comment-stripped; in plain style a ` #` sequence always opens a comment.
-    """
-    token = source_line.split(":", 1)[1].strip() if ":" in source_line else ""
-    if token and not token.startswith(('"', "'")):
-        token = token.split(" #", 1)[0].strip()
-    return token
-
-
-def _keep_original_lines(source_line: str, key: str, old: Any, new: Any) -> bool:
+def _keep_original_lines(block: str, key: str, old: Any, new: Any) -> bool:
     """Whether an unchanged key's original lines may stand (writer rule 1).
 
-    They may only when the value is unchanged AND the original value text
-    means the same under YAML 1.1 and YAML 1.2 AND would not need quoting
-    under writer rule 2. Otherwise the value is re-serialized: e.g. a 1.1
-    `x-memforge-pinned: yes` is rewritten `x-memforge-pinned: true`, because
-    plain `yes` reads back as a string under YAML 1.2.
+    The value is not re-serialized when every scalar in the original YAML
+    subtree is quoted (style ``'`` or ``\"``) or a block scalar (``|`` or
+    ``>``), because those resolve identically under YAML 1.1 and 1.2 and the
+    writer would emit the same text.  For plain scalars the old check
+    applies: keep the lines only when the plain text means the same under
+    both versions and the writer would reproduce it verbatim (so ``yes`` is
+    still rewritten as ``true``).
+
+    ``title``, ``description`` and ``tags`` override the general rule
+    because writer rule 2 requires them to be written as quoted strings:
+    for ``title`` and ``description`` the original is kept only when the
+    scalar is double-quoted (style ``\"``); for ``tags`` it is kept only
+    when every item is a double-quoted scalar.
     """
     if old != new:
         return False
-    token = _value_token(source_line)
+    try:
+        node = yaml.compose(block, Loader=yaml.SafeLoader)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(node, yaml.MappingNode) or node.flow_style:
+        return False
+    # Locate the value node for this key.
+    value_node: yaml.Node | None = None
+    for key_node, val_node in node.value:
+        if key_node.value == key:
+            value_node = val_node
+            break
+    if value_node is None:
+        return False
+    return _value_nodes_keep_original(value_node, block, key)
+
+
+def _tags_keeps_original(node: yaml.Node, block: str) -> bool:
+    """True when ``tags`` may keep its original lines.
+
+    Writer rule 2 requires tags to be written as quoted strings.  The
+    original is kept only when every item is a double-quoted scalar
+    (style ``\"``) and the value is unchanged.
+    """
+    if not isinstance(node, yaml.SequenceNode):
+        # For a non-list tags value, fall through to the scalar check.
+        return False
+    if not node.value:
+        return False
+    for item in node.value:
+        if not isinstance(item, yaml.ScalarNode) or item.style != '"':
+            return False
+    return True
+
+
+def _value_nodes_keep_original(node: yaml.Node, block: str, key: str) -> bool:
+    """True when *every* scalar under *node* may keep its original text.
+
+    Quoted (``'`` / ``\"``) and block (``|`` / ``>``) scalars are always
+    kept (except for ``title``, ``description`` and ``tags`` -- see
+    :func:`_scalar_keeps_original` and :func:`_tags_keeps_original`).
+    Plain scalars must pass the 1.1/1.2 compatibility check (same
+    as the old ``_keep_original_lines`` logic).  For containers every child
+    must pass.
+    """
+    if key == "tags":
+        return _tags_keeps_original(node, block)
+    if isinstance(node, yaml.ScalarNode):
+        return _scalar_keeps_original(node, block, key)
+    children: list[yaml.Node]
+    if isinstance(node, yaml.SequenceNode):
+        children = node.value
+    elif isinstance(node, yaml.MappingNode):
+        children = [v for _, v in node.value]
+    else:
+        return False
+    if not children:
+        return False
+    return all(_value_nodes_keep_original(c, block, key) for c in children)
+
+
+def _scalar_keeps_original(scalar_node: yaml.ScalarNode, block: str, key: str) -> bool:
+    """Whether one ScalarNode may keep its original text.
+
+    For ``title`` and ``description`` the original is kept only when the
+    scalar is double-quoted (style ``\"``), because writer rule 2 requires
+    these keys to be written as double-quoted strings.
+
+    For all other keys quoted (``'`` / ``\"``) and block (``|`` / ``>``)
+    scalars pass.  Plain scalars must mean the same under YAML 1.1 and 1.2
+    and must not need quoting under writer rule 2.
+    """
+    style = scalar_node.style
+    if key in ("title", "description"):
+        return style == '"'
+    if style in ("'", '"', '|', '>'):
+        return True
+    # Plain scalar: extract the exact token text from the block.
+    token = block[scalar_node.start_mark.index:scalar_node.end_mark.index]
     if not token:
-        return False  # block or multi-line values: re-serialize
+        return False
     try:
         as_1_1 = yaml.safe_load(token)
     except yaml.YAMLError:
@@ -694,11 +768,8 @@ def _keep_original_lines(source_line: str, key: str, old: Any, new: Any) -> bool
     as_1_2 = _core_1_2(token)
     if type(as_1_1) is not type(as_1_2) or as_1_1 != as_1_2:
         return False
-    if as_1_1 != old:
-        return False
-    # The canonical rendering must reproduce the original text: then the
-    # original needs no quoting and both YAML readings agree with it.
-    return _render_value(key, old) == token
+    # The canonical renderer must reproduce the exact token.
+    return _render_value(key, as_1_1) == token
 
 
 def _preserve_unchanged(yaml_text: str, original: str, fm: dict[str, Any]) -> str:
@@ -717,8 +788,7 @@ def _preserve_unchanged(yaml_text: str, original: str, fm: dict[str, Any]) -> st
     old_spans, new_spans = _key_spans(block), _key_spans(yaml_text)
     # Last key first, so an earlier span's line numbers stay valid.
     for key in sorted(set(old_spans) & set(new_spans), key=lambda k: new_spans[k][0], reverse=True):
-        source_line = block.split("\n")[old_spans[key][0]]
-        if not _keep_original_lines(source_line, key, old_fm.get(key), fm.get(key)):
+        if not _keep_original_lines(block, key, old_fm.get(key), fm.get(key)):
             continue
         old, new = old_spans[key], new_spans[key]
         source, rendered = block.split("\n"), yaml_text.split("\n")
