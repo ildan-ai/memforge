@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -45,33 +44,63 @@ def test_write_lock_creates_lock_file(tmp_path: Path) -> None:
         assert lock_path.is_file()
 
 
-def _holder(path: Path) -> None:
-    """Acquire the write lock and signal acquisition after 0.5 s."""
-    import time
-
+def _holder(
+    folder: Path, ready: multiprocessing.Event, release: multiprocessing.Event
+) -> None:
+    """Acquire the write lock, signal readiness, then wait for release."""
     from memforge.bundle_store import write_lock
 
-    with write_lock(path):
-        time.sleep(0.5)
+    with write_lock(folder):
+        ready.set()
+        release.wait()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX flock only")
 def test_write_lock_is_exclusive(tmp_path: Path) -> None:
-    """A second process cannot acquire the lock while the first holds it."""
+    """A second process cannot acquire the lock while the first holds it.
+
+    Uses an OS-level non-blocking flock probe on the lock file, so the test
+    has no timing window at all — the child proves it holds an exclusive OS
+    lock, and after the child exits the parent proves the lock is free.
+    """
     import multiprocessing as mp
+    import fcntl
 
-    p = mp.Process(target=_holder, args=(tmp_path,))
+    ready = mp.Event()
+    release = mp.Event()
+    p = mp.Process(target=_holder, args=(tmp_path, ready, release))
     p.start()
-    time.sleep(0.15)  # let the holder acquire the lock
 
-    # Try to acquire from this process — should block.
-    # Use a short timer: if we can't get it within 200 ms, the lock works.
-    started = time.monotonic()
-    with write_lock(tmp_path):
-        elapsed = time.monotonic() - started
-        # We got the lock AFTER the holder released it, so elapsed >= 0.3s.
-        assert elapsed >= 0.3, f"lock not held: elapsed={elapsed:.2f}s"
+    lock_path = tmp_path / ".memforge" / "write.lock"
 
-    p.join()
+    try:
+        # Wait until the child holds the lock.
+        assert ready.wait(timeout=30), "child never acquired the lock"
+
+        # Probe the lock file — the child must hold an exclusive OS lock.
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+        # Let the child release the lock.
+        release.set()
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+        # After the child exits, the non-blocking exclusive lock must succeed.
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    except BaseException:
+        release.set()
+        p.join(timeout=30)
+        raise
 
 
 def test_dot_memforge_symlink_refused(tmp_path: Path) -> None:
