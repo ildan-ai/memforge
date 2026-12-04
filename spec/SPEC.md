@@ -1,10 +1,12 @@
 # MemForge spec
 
-Version 1.0.0.
+Version 2.0.0.
 
 ## Goal
 
 Define a portable, agent-neutral format for persistent memory that any coding agent can consume through a thin adapter. The format describes a folder of typed markdown files with a single index, optionally organized into rollup subfolders. Loading semantics (how an agent reads the folder into a session) are the adapter's responsibility, not this spec's.
+
+From 2.0.0, a MemForge folder is also an Open Knowledge Format (OKF) v0.3 bundle. OKF is a vendor-neutral format for knowledge as Markdown files with YAML frontmatter. Any OKF consumer can read a MemForge folder. MemForge's own meaning lives in keys under the `x-memforge-` prefix, which OKF reserves for producers. §"OKF bundle profile (v2.0.0+)" defines the mapping.
 
 ## Folder layout
 
@@ -16,7 +18,8 @@ MEMORY.md                   # Required. Index of all top-level (tier:index) memo
 <topic>/                    # Optional rollup subfolders (Phase 0+).
   README.md                 # Required when subfolder exists. Acts as the rollup parent (tier:index).
   <name>.md                 # Detail-tier (tier:detail) memory files.
-archive/                    # Reserved subfolder. Contains superseded files; excluded from audit recursion.
+.archive/                   # Reserved subfolder (v2.0.0+; `archive/` before). Contains files archived by a 1.x generator; excluded from audit recursion and outside the OKF bundle.
+index.md                    # (v2.0.0+) Generated OKF index, one per folder that holds memory files.
 ```
 
 Rollup subfolders are first-class in v0.3.0. Detail-tier files inside them are not pointed to from MEMORY.md (which would defeat compression); they are surfaced via the rollup README.md, which IS pointed to from MEMORY.md as a tier:index file.
@@ -90,6 +93,108 @@ The body of a memory file may contain content matching the `sensitivity` label; 
 
 Tools that ship descriptions to external services (e.g., `memory-dedup`) default to redacting descriptions and to refusing cloud dispatchers; operators must explicitly opt-in to either. See `tools/memory-dedup --help`.
 
+## OKF bundle profile (v2.0.0+, pending release)
+
+### Purpose
+
+A 2.0 folder is a conformant OKF v0.3 bundle (OKF §11.1). OKF consumers see current memories as current, follow replacements, and resolve links. MemForge readers keep every 1.0 behavior.
+
+### Key families
+
+A 2.0 memory file carries three families of frontmatter keys.
+
+**OKF keys, written by the projection.** A conforming writer computes these from the MemForge keys on every write. A reader MUST NOT treat them as the source of any MemForge value.
+
+| OKF key | Computed from | Rule |
+| --- | --- | --- |
+| `type` | `type` | Unchanged: one of `user`, `feedback`, `project`, `reference`. |
+| `title` | `x-memforge-name` | Written as a quoted string. |
+| `description`, `tags` | same | Unchanged keys, written as quoted strings. |
+| `status` | `x-memforge-status` | `active` becomes `stable`. `proposed` and `gated` become `draft`. `superseded`, `dropped` and `archived` become `deprecated`. Every live member of a decision topic with an unresolved competing claim becomes `draft`. |
+| `superseded_by` | `x-memforge-superseded-by` | Only with OKF `deprecated`: the replacement's bundle path, with a leading `/`, percent-encoded. Left out when the replacement is outside the bundle (for example in `.archive/`). |
+| `stale_after` | `stale_after` | Optional. OKF's key and meaning (OKF §5.5). An RFC 3339 date or date-time with an offset. A writer MUST reject a date-time without an offset. |
+
+`generated` and `verified` are not written.
+
+**MemForge keys, the source of truth.** Every 1.0 key except those listed under "Keys that stay bare" below moves under the `x-memforge-` prefix, with underscores replaced by hyphens and values unchanged: `x-memforge-name`, `x-memforge-uid`, `x-memforge-tier`, `x-memforge-owner`, `x-memforge-created`, `x-memforge-updated`, `x-memforge-last-reviewed`, `x-memforge-status`, `x-memforge-superseded-by`, `x-memforge-supersedes`, `x-memforge-aliases`, `x-memforge-pinned`, `x-memforge-triggers`, `x-memforge-always`, `x-memforge-do-not-inject`, `x-memforge-dynamic-supplement`, `x-memforge-references-global`, `x-memforge-referenced-by-global`, `x-memforge-decision-topic`, `x-memforge-replaces`, `x-memforge-topic-aliases`, `x-memforge-ever-multi-member`, `x-memforge-agent-session`, `x-memforge-on-behalf-of`. Every rule in this spec that names a 1.0 key applies to its prefixed form.
+
+**Keys that stay bare.**
+- `sensitivity` is always written both bare and as `x-memforge-sensitivity`, with equal values. `access` is optional: when a memory has one, it is written both bare and as `x-memforge-access`, with equal values; when it has none, neither form is written. The bare form lets a reader that knows only 1.0 read the label correctly. Without it, such a reader would treat an absent `sensitivity` as `internal` (§"Sensitivity classification").
+- The legacy `identity` and `signature` keys stay bare and are preserved byte for byte, as §"Attribution fields and legacy fields" requires.
+
+### Reader rules (normative)
+
+A conforming reader MUST accept both a 1.0-form file and a 2.0-form file. When a file carries a key in both forms:
+
+1. `status`: MemForge's six values and OKF's three values are disjoint.
+   - An OKF value in bare `status` is the projection and MUST NOT be read as MemForge state.
+   - A MemForge value in bare `status` is 1.0-form input and becomes the value of `x-memforge-status`, unless rule 4 applies.
+2. `superseded_by`: a list of uids is 1.0-form input. A path string is the projection.
+3. `sensitivity`:
+   - When both forms are present and differ, the reader MUST use the higher value under the tier ordering.
+   - When only one form is present, the reader uses it.
+   - When neither is present, the value is `internal`, as in 1.0.
+4. **Lifecycle keys.** These are `uid`, `status`, `superseded_by`, `supersedes`, `replaces`, `decision_topic` and `ever_multi_member`.
+   - When a bare lifecycle key holds 1.0-form input (for `status`, one of MemForge's six values; for `superseded_by`, a uid list) and differs from its prefixed value, the prefixed value wins and audit reports WARN `lifecycle_bare_conflict`.
+   - A projected OKF value in bare `status` or `superseded_by` is never a conflict (rules 1 and 2).
+   - Rule 4 overrides the "becomes the value" part of rule 1 when the prefixed key exists.
+   - A bare `superseded_by` path is converted back to its one-item uid list before the comparison.
+   - Lifecycle keys change only through the operation that owns them (for example resolve).
+5. `access`: labels have no order.
+   - When only one form is present, the reader uses it. When neither is present, the memory has no access label, as in 1.0.
+   - When both are present and differ, the memory MUST be treated as unreadable:
+     - recall, index generation and export MUST leave it out;
+     - audit reports BLOCKER `access_label_conflict`.
+6. Any other bare MemForge key is 1.0-form input. It wins over a different prefixed value and moves under the prefix on the next write.
+7. A value outside a key's vocabulary is handled as in 1.0. For example, an unknown `status` is a BLOCKER.
+
+### Writer rules (normative)
+
+1. **Canonical form.** In a 2.0 folder, after every write, a conforming writer MUST leave the file in canonical form. (In a 1.x folder, it writes 1.0 form: §"Migration operation (v2.0.0+, pending release)".) Canonical form means:
+   - MemForge keys prefixed;
+   - `sensitivity` written in both forms, with an absent label written explicitly as `internal`;
+   - `access`, when present, written in both forms;
+   - OKF keys projected;
+   - unknown keys preserved;
+   - unchanged values not re-serialized (OKF §4).
+2. **YAML.** The writer MUST write YAML 1.2.
+   - A value read under 1.0's YAML 1.1 rules is written by its 1.1 meaning. For example, `yes` is written as `true`.
+   - `title`, `description` and `tags` are written as quoted strings of their source text.
+   - Any other string value whose plain form would read back as a different value under YAML 1.1 or YAML 1.2 MUST be quoted. Examples: `no`, `on`, `0o12`, `1:30`. This extends the 1.0 canonical-serialization quoting rule (§"Multi-agent concurrency", canonical block) to every frontmatter value.
+   - Duplicate keys MUST be rejected on read.
+3. **Dropped keys.** When a write to an existing memory drops `x-memforge-` keys that the last committed version carried, the writer MUST restore them from that version. A writer that rewrites whole files without knowing the prefix (a whole-file rewrite) is the usual cause.
+   - Restore happens first.
+   - Then bare keys present in the write are applied under the reader rules.
+   - `x-memforge-updated` is set to the write date, not restored.
+   - A key is removed on purpose by setting its prefixed form to `null`. This MUST NOT remove `sensitivity`, `access`, a required key, or a lifecycle key.
+   - A write that changes `x-memforge-name` is a new memory: it gets a new uid and inherits only `sensitivity` and `access`.
+4. **Write lock.** Every MemForge write MUST hold the folder's write lock, an operating-system file lock on `.memforge/write.lock`. Writers outside MemForge can't be locked; the migration handles them (§"Migration operation (v2.0.0+, pending release)").
+5. **Recompute for the whole group.** The competing-claim `draft` projection is recomputed for every member of a decision topic whenever any member is written or resolved, or a snooze starts or ends.
+   - A decision topic with an unresolved competing claim projects `draft` whether or not it is snoozed.
+   - A snooze commit MAY include the projection updates for the members of its topic. This amends the snooze commit scope rule, which otherwise allows only the snooze record.
+   - A snooze that expires on the clock changes no projection, so it is never projection drift.
+
+### Folder layout additions
+
+- Every folder that holds memory files carries an `index.md` (OKF §8), generated by the index generator. The folder root's `index.md` frontmatter carries:
+  - `okf_version: "0.3"`;
+  - `title` and `description`;
+  - `x-memforge-scope: local-store`.
+
+  A regeneration MUST keep existing root frontmatter (OKF §8.1). Listings follow the index ceiling (§"Index format").
+- Generated `index.md` files are not memory files. Every invariant that ranges over memory files, including invariant 28's sibling coverage of a rollup `README.md`, excludes them, as it excludes `MEMORY.md`.
+- `MEMORY.md` keeps its role. It has no frontmatter, so OKF consumers don't treat it as a concept.
+- Links written by a conforming writer are relative Markdown links, percent-encoded. Readers MUST still accept `[[slug]]` pointers (invariant 28).
+- `index.md` and `log.md`, in any letter case, MUST NOT be memory file names (OKF §3.1). Two memory files whose paths differ only by letter case are a BLOCKER.
+
+### What a MemForge folder is
+
+A MemForge folder is local data. It may hold memories labeled `restricted` and `privileged`, and OKF consumers do not honor MemForge labels.
+
+A MemForge folder MUST NOT be supplied to a consumer that transmits it beyond the operator's own machine and tools. Examples are a catalog upload, a public directory or a synchronization service. Sharing uses §"Export operation (v2.0.0+, pending release)".
+
+This is a statement of intended use, not a control. MemForge cannot prevent a program the operator runs from reading the folder.
+
 ## Type taxonomy
 
 Every memory has exactly one type. The type determines how agents and tools treat the memory.
@@ -138,13 +243,15 @@ The `status` field is the single source of truth for memory lifecycle. v0.3.0 in
 - **`active`** (default when absent): The memory reflects current state and applies. Surfaces normally.
 - **`proposed`**: A new memory under review. Surfaces normally but adapters MAY tag it as draft.
 - **`gated`**: The memory is contingent on an external decision (counsel signoff, vendor signature, etc.). Surfaces normally but tools MAY watch the gate.
-- **`superseded`**: Replaced by another memory. The `superseded_by` field MUST point to the replacement. Generators MUST archive these files (move to `archive/`) within the time-to-archive SLO.
-- **`dropped`**: The memory's premise no longer applies; not replaced. Generators MUST archive.
-- **`archived`** (terminal): The memory has been moved to `archive/`. Should not appear outside `archive/`.
+- **`superseded`**: Replaced by another memory. The `superseded_by` field MUST point to the replacement. Through 1.x, generators MUST archive these files (move to `archive/`) within the time-to-archive SLO. From 2.0.0 the file stays at its path, projected to OKF `deprecated`, so links and replacements resolve (OKF §5.4).
+- **`dropped`**: The memory's premise no longer applies; not replaced. Through 1.x, generators MUST archive. From 2.0.0 the file stays at its path, projected to OKF `deprecated`.
+- **`archived`** (terminal): The memory has been moved to the archive folder (`.archive/` from 2.0.0). Should not appear outside it. No memory enters `archived` in a 2.0 folder; the value remains valid for files a 1.x generator archived.
 
 Pointer-hook status flags ("DROPPED", "PENDING", etc. in MEMORY.md hook lines) are deprecated in v0.3.0 in favor of frontmatter-driven status. The generator (when implemented) is the only sanctioned mover; manual archive moves are discouraged.
 
 **v0.4.0 status enumeration enforcement.** The valid `status` values are exactly the six listed above: `active`, `proposed`, `gated`, `superseded`, `dropped`, `archived`. Any other value (including empty string, typos, or unratified future-extension values) is a HEAD-pure audit BLOCKER. Adapters MUST reject writes with invalid status at write-time.
+
+**Archive folder (v2.0.0+).** The 1.0 `archive/` folder is named `.archive/`. A folder whose name starts with `.` is outside an OKF bundle (OKF §3.2), so archived memories stay out of OKF consumers as they stayed out of `MEMORY.md`. For one minor release, readers MUST accept both names. A link that resolves into `.archive/` is written as plain label text in the bundle. A `superseded_by` whose replacement is in `.archive/` is left out of the OKF projection, as the projection table says.
 
 **Live set for multi-agent concurrency.** For the purposes of competing-claim grouping (see §"Multi-agent concurrency"), memories with `status ∈ {active, proposed, gated}` are *live*. Memories with `status ∈ {superseded, dropped, archived}` exit the live set. The live-set partition is normative and used by the reader-side competing-claim contract.
 
@@ -157,7 +264,7 @@ A rollup subfolder is a topic-coherent grouping that compresses the MEMORY.md in
 1. The subfolder is named for the topic anchor (e.g., `auth/`, `infra/`, `monitoring/`).
 2. The subfolder contains a `README.md` file with `tier: index` and frontmatter describing the rollup. This README.md is the only file in the subfolder that surfaces in the parent MEMORY.md.
 3. Detail-tier files (`tier: detail`) inside the subfolder are deep-dive lookups, not session-start context.
-4. Audit tools MUST recurse into rollup subfolders (excluding `archive/`) to validate frontmatter, but MUST NOT generate parent-MEMORY.md pointers for detail files.
+4. Audit tools MUST recurse into rollup subfolders (excluding the archive folder) to validate frontmatter, but MUST NOT generate parent-MEMORY.md pointers for detail files.
 
 When a topic accumulates 5+ topic-coherent memories, tooling SHOULD suggest creating a rollup subfolder. The `memory-rollup` tool (Phase 1) automates the move; the spec defines the target shape.
 
@@ -175,6 +282,8 @@ Sensitivity is metadata, not access control. Adapters MAY honor it (for example 
 - **`privileged`**: Attorney-client privileged or equivalent. MUST NOT cross to any network-bound destination unless the operator has explicitly marked the destination as privileged-eligible (typically local-only models).
 
 Sensitivity is the memory author's declaration at the time of writing. Tooling MAY suggest upgrades but MUST NOT downgrade automatically.
+
+**Bare mirror (v2.0.0+, pending release).** `sensitivity` and `access` are written both bare and prefixed (§"OKF bundle profile (v2.0.0+, pending release)"). Audit reports BLOCKER `label_mirror_mismatch` when one form of `sensitivity` is missing, or when the two forms of either key disagree. `access` may be absent in both forms; one form present without the other is a mismatch.
 
 ### Sensitivity enforcement (v0.4.0+)
 
@@ -281,6 +390,11 @@ Section headers (`##`, `###`) MAY group pointers by theme. An introductory parag
 
 **Operator text in a generated file.** A generator that copies text it does not control into a generated file (the preamble of a generated `MEMORY.md`, the body of a pinned memory placed in an `AGENTS.md`) SHOULD copy it as literal text: inside a backtick code fence one backtick longer than the longest run of backticks in the text, and at least three. No line of the text can close a fence that long, so nothing in it (a heading, a fence of its own, an HTML block, a comment) reaches the generated text around it, and no body heading is moved or rewritten. The reference generators (`memory-index-gen`, `agents-md-gen`) do this. A tool that reads such a preamble back (`memory-preamble-extract`) takes a block that is one such fence from its first line to its last as the preamble, without the fence lines, and does not end the preamble at a heading or bullet inside the fence. A generator still refuses text that carries a marker only the generator writes (the generated header, the competing-claims block), because line-based readers do not track fences.
 
+**Index ceiling (v2.0.0+, pending release).** The index generator applies a sensitivity ceiling to `MEMORY.md` pointers and `index.md` listings.
+
+- The default is `internal`, configurable as `index.sensitivity_max`. A value above `internal` raises audit WARN `index_ceiling_raised`.
+- `--viewer-tier` keeps filtering on `access` labels, as in 1.0.
+
 ## Recall operation (v0.6.0+)
 
 Earlier spec versions assume an adapter loads the `tier: index` hotlist (`MEMORY.md`) into every session. As a memory set grows, bulk-loading the whole index becomes token-expensive and the one-line index pointers become too terse to reliably surface the right memory at the right moment. The **recall operation** is an alternative, query-driven loading strategy: given a query string, a recall consumer surfaces only the memories whose triggers match, injecting their `description` text (not their bodies) so the agent can read the full file on demand.
@@ -312,7 +426,7 @@ Given a query string and a memory folder, a conforming recall consumer produces 
 2. **Match inclusion.** A live memory with `do_not_inject: false` is eligible for inclusion when the query matches its trigger set, where the trigger set is `explicit triggers UNION derived(name, tags, description)`. A memory with no `triggers` field is still match-eligible via its derived trigger set. Matching MAY apply case-folding, stemming, and synonym expansion; the specific scheme is implementation-defined.
 3. **Injection suppression.** No memory with `do_not_inject: true` appears in the result set.
 4. **Body exclusion.** The result set carries each memory's `description` plus a resolvable reference (path or uid), NOT its body. Because `description` is public-classification metadata that MUST be free of secrets, PII, and codenames (see §"Sensitivity and the description field"), recall injection is safe by construction. A consumer MUST NOT inject body content as part of recall.
-5. **Sensitivity / access honored.** A recall consumer MUST apply the same `sensitivity` and `access` filtering it would apply to any other surfacing path (see §"Sensitivity classification", §"Access labels").
+5. **Sensitivity / access honored.** A recall consumer MUST apply the same `sensitivity` and `access` filtering it would apply to any other surfacing path (see §"Sensitivity classification", §"Access labels"). A recall consumer that injects results into a model it does not run locally SHOULD apply a sensitivity ceiling of `internal` or lower. From 2.0.0, the reference reader's default ceiling is `internal`, configurable as `recall.sensitivity_max`. A configured value above `internal` raises audit WARN `recall_ceiling_raised`.
 6. **Liveness.** Memories with `status ∈ {superseded, dropped, archived}` are excluded, consistent with the live-set partition in §"Status semantics".
 7. **Fail-open-empty.** A recall consumer that cannot produce a result (missing or unreadable index, parse error, timeout) MUST yield an empty result set and MUST NOT block, delay, or fail the operation it serves. Recall is an enhancement, never a gate.
 
@@ -406,7 +520,7 @@ Two writers (two CC sessions, two human operators, an agent and an operator, two
 
 - **`replaces`** (list of UIDs, advisory only): a writer setting `replaces:` is *proposing* the listed UIDs are no longer authoritative. Readers MUST NOT drop UIDs based on `replaces:` alone; only `status: superseded` on the target memory is the authority signal. Cardinality cap: 20. Every UID in `replaces:` MUST share the proposer's `decision_topic`; cross-topic `replaces:` is rejected at write-time and is a HEAD-pure audit BLOCKER if it slips through.
 
-- **`superseded_by`** (list of UIDs, length exactly 1 when present): set ONLY by the resolve operation as part of an atomic operator-confirmed resolution. Writers MUST NOT hand-edit. Adapters MUST NOT mirror-write as a side effect.
+- **`superseded_by`** (list of UIDs, length exactly 1 when present): set ONLY by the resolve operation as part of an atomic operator-confirmed resolution. Writers MUST NOT hand-edit. Adapters MUST NOT mirror-write as a side effect. (v2.0.0+) A `superseded_by` written by the OKF projection is not a mirror-write when the replacement it names is the same as the one in `x-memforge-superseded-by`, which a resolve set.
 
 - **`topic_aliases`** (optional, on the canonical anchor): list of alias slugs for cross-slug grouping. Anchor selection is HEAD-pure: the canonical anchor of a `decision_topic` group is the unique `status: active` member of the group (well-defined whenever the group carries `ever_multi_member: true`, since exactly-one-active is enforced). Aliases take effect only when bidirectional (mutual): anchor A lists B AND anchor B lists A. One-sided aliases are inactive (audit WARN). Cardinality cap: ≤ 10 aliases per anchor (audit MAJOR if exceeded). Adapters and `memory-audit` MUST detect cycles over the entire active mutual alias graph (transitive closure); cycles are HEAD-pure BLOCKER. `topic_aliases` mutations on a current anchor MUST occur in a `memforge: resolve <topic>` or `memforge: alias <topic>` commit (single-file scope).
 
@@ -488,7 +602,19 @@ audit:
 
 **Validation rules (HEAD-pure).** `audit.audit_window_days` MUST be ≥ 30 (BLOCKER if lower; the audit refuses to run on a sub-floor config). `audit.snooze_horizon_days` MUST be in `[1, 90]` (MAJOR if out of range). `audit.stale_collision_days` MUST be in `[1, 30]` (MAJOR). `audit.snooze_cap_per_author` MUST be in `[1, 100]` (MAJOR). `audit.decision_bearing_tags` MUST be a list of strings.
 
-**Edit gate (Tier 2).** All edits to `.memforge/config.yaml` MUST occur in commits whose message starts with `memforge: config` AND that touch ONLY the config file. Multi-file or wrong-prefix commits modifying config are BLOCKER. The config file follows links, so "the config file" here is every committed path a loader can open as it: any case spelling of `.memforge/config.yaml` or of `.memforge` (macOS and Windows open either), a committed link at `.memforge`, at `.memforge/config.yaml` or anywhere on the way, and the file inside the repository that such a link chain ends at, as committed before or after the commit. A link chain is followed as the file system follows it: one name at a time, `..` applied after the link before it, and an absolute target under the repository top read as that repository path. A committed config link chain that cannot be followed to a file inside the repository (it leaves the repository, climbs above its top, or passes more than 40 links) is a BLOCKER in any commit that changes a link of that chain, whatever the prefix.
+**Keys added in 2.0.0 (pending release):**
+
+```yaml
+spec_version: "2.0.0"        # the folder's format; set by the migration operation
+migrate:
+  auto: true                 # false: never migrate on a write; manual `migrate` only
+recall:
+  sensitivity_max: internal  # recall default ceiling
+index:
+  sensitivity_max: internal  # MEMORY.md and index.md ceiling
+```
+
+**Edit gate (Tier 2).** All edits to `.memforge/config.yaml` MUST occur in commits whose message starts with `memforge: config` AND that touch ONLY the config file. Multi-file or wrong-prefix commits modifying config are BLOCKER. (v2.0.0+) A commit with the prefix `memforge: migrate 2.0` or `memforge: migrate 1.x` may change `spec_version` and `migrate.auto` in the same commit as memory files; any other config change in such a commit is a BLOCKER. The config file follows links, so "the config file" here is every committed path a loader can open as it: any case spelling of `.memforge/config.yaml` or of `.memforge` (macOS and Windows open either), a committed link at `.memforge`, at `.memforge/config.yaml` or anywhere on the way, and the file inside the repository that such a link chain ends at, as committed before or after the commit. A link chain is followed as the file system follows it: one name at a time, `..` applied after the link before it, and an absolute target under the repository top read as that repository path. A committed config link chain that cannot be followed to a file inside the repository (it leaves the repository, climbs above its top, or passes more than 40 links) is a BLOCKER in any commit that changes a link of that chain, whatever the prefix.
 
 **Two-phase cutover for `decision_bearing_tags` shrinks.** A config change that shrinks `decision_bearing_tags` does NOT take effect immediately. For one full `audit.audit_window_days` after the shrink commit, the effective set is `union(old_tags, new_tags)` and audit emits MAJOR for the duration. At window end, the shrink takes effect. Operators may override via `memforge: config-major` prefix with a manifest of affected UIDs in the commit body; audit BLOCKER until each manifested UID is reconciled.
 
@@ -497,7 +623,7 @@ audit:
 A consumer (CC adapter, memory-query, MEMORY.md generator) MUST:
 
 1. Group memories by `decision_topic`, including topic-aliases-mapped groups (mutual aliases only). Memories with `status ∈ {superseded, dropped, archived}` are excluded; memories with `status ∈ {active, proposed, gated}` are included. Memories with any other `status:` value are excluded from grouping AND trigger the status-enumeration BLOCKER in audit.
-2. For any group with two or more live members AND no active snooze, surface the set as a competing-claim block per the canonical serialization below.
+2. For any group with two or more live members AND no active snooze, surface the set as a competing-claim block per the canonical serialization below. (v2.0.0+) The block MUST still list every live member; members above the index ceiling, or excluded for an `access_label_conflict`, appear by uid with `restricted: true`, the same rule that applies under a viewer filter.
 3. **Snooze interaction**: when a snooze is in effect, the competing-claim block is SUPPRESSED but the canonical serialization includes a separate "snoozed" line listing the topic, snooze creator, `snoozed_until`, and `snooze_reason`. Operators are NOT blinded.
 4. Refuse to silently pick a winner. Refuse to drop members based on any unratified `replaces:` claim.
 
@@ -546,6 +672,13 @@ Canonical serialization rules (mandatory for byte-match CI):
 **Tier 1 WARNs**: alias non-mutual; near-duplicate slugs (edit distance ≤ 2 lacking mutual alias); adapter horizon misconfiguration; snooze author-correlation heuristic.
 
 **Tier 2 (commit-log) BLOCKERs**: status transition to `superseded` outside resolve commit; `superseded_by:` written outside resolve commit; `decision_topic` mutation on existing memory outside resolve commit; memory deletion of group member outside resolve commit (a live member moved into `archive/` counts as deleted; a `superseded`, `dropped` or `archived` one does not); resolve-commit scope violation; config edit outside `memforge: config` commit; a config link chain that cannot be followed to a file inside the repository (§"Config file"); a committed link at or under the snooze folder or on the way to it (§"Snooze record"); waiver-file edit outside a waiver-only `memforge: waiver` commit (§"Audit waivers").
+
+**Comparison by meaning (v2.0.0+, pending release).** Every Tier 2 rule compares parsed values, not text.
+- A conforming audit reads both versions of a changed memory through the reader rules of §"OKF bundle profile (v2.0.0+, pending release)" and compares MemForge values as parsed YAML 1.1 values.
+- Moving a key between its bare and prefixed forms is not a change.
+- Changing a projected OKF key is not a change.
+- Regenerating `index.md` is not a change.
+- Rewriting link syntax to the same target is not a change.
 
 **Merge commits (Tier 2).** A merge is judged by what it changes on its first parent, whichever parent the change came from. A change that a merged branch's own commits made since the merge base is checked on those commits, not again on the merge, when both hold: the merge result for that path is the branch's (the same file, or for a memory the same `status`, `superseded_by`, `decision_topic` and `topic_aliases`), and every branch commit that touched the path is inside the audit window. A merge that writes another value of the same kind, or that brings in a branch commit older than the window, is checked as the merge's own change. Anything else a merge brings onto its first parent (a side chosen against a change on the first parent, a branch with no merge base, a new result) is checked as the merge commit's own change under the rules above.
 
@@ -756,6 +889,127 @@ Three cases cover most stores. Full walkthroughs are in `docs/team-bootstrap.md`
 - **A company with single sign-on and required signed commits.** The host requires signed commits, a code owners rule covers `.memforge/`, and the list is generated from the identity provider's key records. In `gpg` mode each receiver's keyring holds the signers' public keys. Receivers run `memforge sync --trust-head <commit>` once. The host enforces signing; `sync` enforces the committed list.
 - **Keyless (`gitsign`).** `.memforge/allowed_identities` lists each certificate identity and issuer. Receivers install `gitsign` with their organization's trust configuration and run `memforge sync --trust-head <commit>`. Needs network access to the trust roots and the log.
 
+## Migration operation (v2.0.0+, pending release)
+
+### Recognition
+
+A folder's format is the major version of `spec_version` in `.memforge/config.yaml`.
+- A major version of 2 is a 2.0 folder.
+- A lower value, or a missing key, is 1.x.
+- A value that does not parse is refused with a message, and nothing writes until it is fixed.
+- A higher major version is refused with a message naming the upgrade direction.
+
+### When it runs
+
+A conforming 2.0 implementation migrates a 1.x folder when either of these happens:
+- a 2.0 write to the folder has committed;
+- the operator invokes the migration operation.
+
+**Automatic migration** (after a write) runs only when all of these hold:
+- `migrate.auto` is not `false`;
+- the folder's repository has no git remote and no signer list;
+- preflight passes.
+
+**Operator-invoked migration** needs preflight to pass. For a folder with a remote or a signer list, it also needs the operator to confirm explicitly, as a separate flag and not a prompt default, that every client that syncs the folder runs 2.0 or a recognizing 1.x release (§"1.x recognition release"). Without that confirmation it MUST refuse.
+
+(Informative.) A client that does not recognize 2.0 and writes to the folder anyway writes 1.0-form files. The reader rules accept them, a conforming writer canonicalizes them on the next write, and lifecycle and label keys can't be lowered through them (reader rules 3 to 5).
+
+Until a folder migrates, a 2.0 implementation writes 1.0-form files to it and keeps every 1.0 behavior.
+
+### Steps (normative post-conditions)
+
+1. **Preflight**, read-only. It passes when:
+   - audit reports no BLOCKER under the 1.x rules (a 1.x folder is not yet expected to meet invariants 29 to 31, which the migration's own verify step checks);
+   - the DLP cross-check passes;
+   - no reserved or case-colliding names exist;
+   - no `access_label_conflict` exists.
+2. **Build.** The migration is built in a separate git worktree at the folder's current commit. The folder's own working tree MUST NOT be modified during the build.
+3. **Verify**, in that worktree:
+   - 2.0 audit reports no BLOCKER;
+   - the bundle is OKF-conformant;
+   - every link resolves;
+   - the memory count is unchanged;
+   - for every live memory, recall returns the same uids under the default ceiling, when queried by the memory's name, triggers and tags;
+   - every memory carries `sensitivity` in both forms (an absent 1.0 label is written explicitly as `internal`), and `access` in both forms when it had one;
+   - a 1.0 reader of the bare keys sees every memory's original effective `sensitivity`.
+
+   On success, the worktree commits with the message `memforge: migrate 2.0`, signed when the folder has a signing configuration. On failure, the worktree is discarded and the folder is unchanged.
+4. **Swap.**
+   - Holding the write lock, the implementation confirms that the folder's branch still points at the build's starting commit.
+   - It fast-forwards with a merge that refuses to overwrite uncommitted changes.
+   - After the merge, it reports any touched path whose working-tree content differs from the migration commit. Such a path was written after the merge updated it, and it is kept.
+   - If the branch moved or the merge refused, the build is discarded and retried after the next write. After three failed attempts, it retries only after ten minutes without a write.
+   - A write by a program that does not hold the write lock, landing on a touched path during the merge's own checkout, can be overwritten. Implementations MUST state this in user documentation.
+5. **Record.**
+   - The commit before the migration is tagged `memforge-pre-2.0`.
+   - A summary of counts by kind of change, naming no memory, is written to `.memforge/migration-2.0.txt`.
+   - The mapping of links converted to plain text is kept, never committed, in `.memforge/migration-2.0-links.json`, until a revert or until 30 days pass.
+   - For 24 hours, interactive commands report the migration on the standard error stream. Hook and recall output MUST NOT carry the notice.
+
+### Implementation surface (informative)
+
+The reference CLI exposes these operations as `memforge migrate` (with `--dry-run` to show the plan and change nothing, and `--revert` to run the revert operation) and `memforge export --okf --to <folder>` (with `--tier`). Other implementations MAY expose them differently; conformance is judged by the post-conditions, not by the command line.
+
+### Revert
+
+The revert operation follows the same build, verify and swap steps in the reverse direction. It does not use `git revert`. It:
+1. converts every memory, including memories created after the migration, back to 1.0 form;
+2. moves `deprecated` memories into `archive/`, and renames `.archive/` back to `archive/`;
+3. restores links from the link mapping;
+4. sets `migrate.auto: false`;
+5. verifies with an audit that recognizes the migration prefixes;
+6. commits as `memforge: migrate 1.x`.
+
+### Commit prefixes
+
+`memforge: migrate 2.0` and `memforge: migrate 1.x` commits:
+- MAY change memory files together with `spec_version` and `migrate.auto`;
+- MAY move files between `archive/` and `.archive/`;
+- MUST NOT delete a memory;
+- MUST keep every memory's MemForge values equal, compared by meaning.
+
+Within a window that restarts at each such commit, the commits MUST alternate in direction. The window is thirty days, and ninety days at most from the first such commit. A commit that carries one of these prefixes and breaks any rule here is a BLOCKER.
+
+## 1.x recognition release
+
+A 1.x release that conforms to this section reads `spec_version` in `.memforge/config.yaml`. When its major version is 2 or higher, the release:
+- MUST refuse every write to the folder;
+- MUST print a message naming the upgrade direction;
+- MAY still read the folder, using the bare `sensitivity` and `access` keys.
+
+It recognizes `memforge: migrate 2.0` and `memforge: migrate 1.x` commits under the rules of §"Migration operation (v2.0.0+, pending release)", and compares Tier 2 changes by meaning. A 1.x release that does not conform to this section is not supported on a 2.0 folder.
+
+## Export operation (v2.0.0+, pending release)
+
+The export operation builds a separate OKF v0.3 bundle for sharing. It is the only operation that supports sending MemForge content beyond the operator's own machine and tools.
+
+- **Tier.**
+  - The tier defaults to `public`.
+  - `internal` requires an explicit declaration that the destination is the operator's own tools, because `internal` is not for external publication (§"Levels").
+  - No tier above `internal` is exportable.
+- **Inclusion.** A memory is included only if all of these hold:
+  - its `sensitivity` is within the tier;
+  - its `access` is absent or exactly `public` or `internal`;
+  - it is live or deprecated;
+  - it is valid UTF-8 and parses without duplicate keys;
+  - its `type` is one of the four values;
+  - the DLP scan and label cross-check pass on its exact bytes;
+  - every live member of its decision topic, with topics joined by mutual aliases only, also passes.
+- **Copied files.** Only included memory files, and the `index.md` files the export generates for them. Nothing else from the folder is copied.
+- **Copied keys.** Only `type`, `title`, `description`, `tags`, `status`, `stale_after`, `x-memforge-uid` and `x-memforge-tier`, plus `superseded_by` when its target is included. The export's root `index.md` carries `x-memforge-scope: export`.
+- **Redaction, by allowlist.** In every copied value and body, including code, these MUST be replaced with `[withheld]`:
+  - every token of uid form that does not belong to an included memory, matched case-insensitively after decoding percent-encoding and HTML entities;
+  - every multi-part file stem or decision topic slug of a memory or topic not included, matched the same way.
+
+  A token that belongs to an included memory is kept. One-word stems and free-text names are not matched.
+- **Links** to a memory not included are written as their label text, after redaction.
+- **Output.**
+  - It goes to a new, empty folder outside any MemForge folder, and outside any git work tree unless the operator asks for it.
+  - It is deterministic.
+  - The DLP scan, a literal leak check and OKF conformance run on the bytes written, and the export fails if any of them fails.
+  - Messages carry counts and reason codes, and name no memory.
+- **What the guarantee rests on.** It rests on labels. A memory whose content is more sensitive than its label can be exported. The DLP scan does not recognize privileged content.
+
 ## Security considerations
 
 Commit trust (§"Commit trust (v1.0.0+)") is the one supported trust model. The boundary statements an operator needs:
@@ -787,16 +1041,16 @@ These are the residual risks of commit trust. They are stated here so a deployer
 
 A MemForge folder is well-formed if, and only if:
 
-1. Every `.md` file other than `MEMORY.md` (and within `archive/`) has a valid frontmatter block.
+1. Every `.md` file other than `MEMORY.md` and generated `index.md` files (and within the archive folder) has a valid frontmatter block.
 2. Every such file has `name`, `description`, and `type` set, and `type` is one of `user | feedback | project | reference`.
 3. If present, `sensitivity` is one of `public | internal | restricted | privileged`. Absence is allowed and equivalent to `internal`.
 4. If present, `tier` is one of `index | detail`. Absence at top-level is treated as `index`. Absence inside a rollup subfolder is treated as `detail`.
 5. If present, `status` is one of `active | proposed | gated | superseded | dropped | archived`. Absence is treated as `active`.
 6. If present, `uid` is unique across the folder (and across the cross-folder reference graph if `references_global` is used).
-7. Every `tier: index` file MUST appear exactly once in `MEMORY.md`.
+7. Every `tier: index` file MUST appear exactly once in `MEMORY.md`. From 2.0.0 this covers every `tier: index` file within the index ceiling and not excluded for an `access_label_conflict`; audit reports how many files the ceiling and conflicts left out.
 8. Every pointer in `MEMORY.md` resolves to an existing `tier: index` file.
 9. `MEMORY.md` has no frontmatter block.
-10. Files inside `archive/` MAY have any status (including pre-archive). Archive content is excluded from the integrity check.
+10. Files inside the archive folder (`.archive/` from 2.0.0, `archive/` before) MAY have any status (including pre-archive). Archive content is excluded from the integrity check.
 11. If a file has `status: superseded`, a `superseded_by` field MUST be set. In v0.4.0+, `superseded_by` MUST have length exactly 1 (a single winner UID), and the asymmetric-supersession invariant in §"Multi-agent concurrency" applies (the winner's `replaces:` MUST list this UID, both share `decision_topic`, and the winner is the sole `status: active` member of the group).
 12. (v0.4.0+) For any `decision_topic` group whose anchor or any member carries `ever_multi_member: true`, exactly one member has `status: active`. Zero or two-plus active is BLOCKER.
 13. (v0.4.0+) The `ever_multi_member` flag, once `true`, is monotonic: any commit that flips it to `false` is BLOCKER.
@@ -811,6 +1065,9 @@ A MemForge folder is well-formed if, and only if:
 27. (v0.7.0+) **Frontmatter parses as a YAML mapping.** Wherever a memory file carries a *recognized* frontmatter block (an opening `---` fence with a closing `---` on its own line), the enclosed block MUST parse (via a YAML safe-loader) as a *mapping* of key/value pairs or be empty (an empty block is the empty mapping). A YAML parse error (most commonly an unquoted `:` followed by a space inside a value such as `description:` or `name:`) or a non-mapping scalar/list result is a HEAD-pure BLOCKER. This restates the parse requirement implicit in invariant 1 as a named, write-time-checkable property: the validate operation (§"Write-validation operation (v0.7.0+)") enforces exactly this subset eagerly at the write boundary, so the break is rejected before commit instead of surfacing at the next full audit. An opening `---` with no recognized closing fence, like the absence of any fence, is treated as no frontmatter block and is invariant 1's concern for memory files, not a violation of this invariant.
 28. (v0.8.0+) **A rollup README reaches every sibling it hides.** For every rollup subfolder that contains a `README.md`, each sibling `.md` file in that subfolder (excluding `README.md` itself) MUST be referenced by at least one POINTER in that `README.md`, and every pointer in that `README.md` MUST resolve to a `.md` file that exists somewhere in the folder. A POINTER, for this invariant, is exactly one of two forms and nothing else: a wikilink `[[slug]]` (optionally `[[slug|label]]` or `[[slug#anchor]]`), resolving to `slug.md`; or a markdown inline link whose target ends in `.md`, `](path.md)` (optionally `](./path.md)` or with a trailing `#anchor`), resolving to that path's basename. The set is CLOSED so the check is deterministic and portable: any other textual mention of a filename, including a backticked bare filename in prose, is NOT a pointer and an implementation MUST NOT count it as one. Within those two forms an implementation MUST NOT require a particular list marker or line position, because a numbered-prose entry carrying an inline link is as valid as a bulleted one. An external URL that happens to end in `.md` is not a folder-relative pointer and is excluded. Pointers are read from PROSE ONLY: text inside a fenced code block, an inline code span, or an HTML comment MUST be excluded before extraction, in both directions. A link shown as a documentation example, or one left in a commented-out note, is not a membership claim, and leaving that unstated would let two conforming implementations disagree on the same folder. This closes the reachability hole left by invariants 7 and 8: those govern `MEMORY.md`, and by §"Rollup subfolders" item 4 a detail file is deliberately NOT pointed to from `MEMORY.md`, so the rollup `README.md` is a detail file's ONLY path to a reader. A README that omits a sibling makes that memory exactly as unreachable as a subfolder with no README at all, which the folder layout ("README.md, Required when subfolder exists") already treats as malformed. Conformance is decided by comparing the pointer SET against the sibling SET in both directions, never by comparing counts: a duplicate pointer alongside an omission yields equal counts while a memory is still lost. A pointer resolving to a file in a DIFFERENT subfolder, or at folder root, is a legitimate cross-reference and satisfies the resolvability direction; it does NOT satisfy the coverage direction for any sibling. Applies only where a rollup `README.md` is present.
 
+29. (v2.0.0+) The folder is a conformant OKF v0.3 bundle: OKF §11.1, reserved names, no case collisions, and a root `index.md` carrying `okf_version`.
+30. (v2.0.0+) `sensitivity` is present in both forms and equal; `access` is either absent in both forms or present in both and equal (`label_mirror_mismatch`); and no `access_label_conflict` exists.
+31. (v2.0.0+) Every OKF projection key equals the value the projection computes from the MemForge keys. A mismatch is WARN `projection_drift`; a conforming writer repairs it on the next write.
 <!-- markdownlint-enable MD029 -->
 
 The `tools/memory-audit` script verifies these invariants plus health heuristics. v0.4.0+ adds the Tier 1 / Tier 2 split documented in §"Multi-agent concurrency". Commit trust (§"Commit trust (v1.0.0+)") is an operation on the shared branch, not a property of folder shape, so it adds no integrity invariant.
@@ -853,9 +1110,11 @@ MemForge is **not** a secrets store. Never put credentials, tokens, or private k
 
 The `sensitivity` and `access` frontmatter fields exist to let adapters make containment decisions about memories whose content is legitimately in the folder but whose exposure scope is narrower than the folder itself. Privileged legal material, pre-launch commercial strategy, attorney correspondence: these belong in the folder, but a cloud-IDE adapter should never export them.
 
+A sensitivity label is metadata. It controls what MemForge's own operations do: recall, index generation, export and cloud dispatch. It does not stop a local program from reading a file.
+
 Adapters MAY add encryption layers if they target a multi-developer or shared-workspace scenario, but the core format assumes plaintext-at-rest is acceptable for the content the format is designed to hold.
 
-## Not in scope as of v1.0.0
+## Not in scope as of v2.0.0
 
 - Specific RBAC enforcement (adapter responsibility, not spec).
 - Encryption protocols (adapter responsibility).
@@ -873,6 +1132,9 @@ Adapters MAY add encryption layers if they target a multi-developer or shared-wo
 - Verification of content that reaches an agent by a path other than `sync`.
 - Cross-machine merge resolution beyond exactly-one-active. Same as v0.3.x / v0.4: git merge with operator hand-resolution.
 - CRDT semantics. Future ADR if surface-not-resolve fails under load.
+- Importing OKF bundles from other producers.
+- Proposing a sensitivity field to the OKF specification.
+- Access control on local files. MemForge labels are metadata.
 
 ## Versioning history
 
@@ -892,3 +1154,12 @@ Entries for v0.5.0 through v0.5.3 describe the in-repo trust model that v1.0.0 r
 - v0.6.3 , patch bump: deterministic pointer-hook truncation. The index generator MUST keep every emitted `MEMORY.md` pointer line within the 180-byte cap by truncating the hook on a UTF-8 boundary + appending `...`; the authoritative full `description` stays in frontmatter + the recall index, so truncation is lossless for recall (§"MEMORY.md format"). Closes the long-standing gap where a rich `description` produced an over-cap generated pointer line, reconciling the generator with the existing 180-byte audit check. No frontmatter or normative-contract change; every v0.6.2 folder remains conformant under v0.6.3 readers and regenerating an index only shortens over-cap hooks. (Spec VERSION jumps 0.6.2 -> 0.6.3; there is no 0.6.2-internal change.)
 - v0.6.1 , patch bump: adds the §"Recall-readiness lint" section (defines the lint operation by the dimensions it scores and a normative cloud-dispatch safety posture, NOT by a scoring algorithm; lint is advisory, read-only, and never a hard gate) plus the §"Tier and recall (clarification, v0.6.1+)" note (a live `tier: detail` memory is recall-eligible on the same terms as an `index`-tier memory; the `index`/`detail` split governs the session-start `MEMORY.md` hotlist, not query-driven recall). Reference implementation: the `memory-lint` reader scores recall-readiness + token cost, and `memory-audit` adds spec-mandated recall-field WARNs plus an advisory always-set budget WARN. No frontmatter or normative-contract change, so every v0.6.0 folder remains conformant under v0.6.1 readers.
 - v1.0.0 , major bump: commit trust replaces the in-repo trust model. Removes the sections "v0.5.0 surface map", "Multi-identity primitives" (except its frontmatter fields, replaced by the advisory attribution fields), "Signed envelope scope", "Mixed v0.4 / v0.5 deployment posture", "Agent session attestation content scope", "Cryptographic attribution", "Operator identity + cross-store references", "Messaging adapter contract", "Key lifecycle + revocation" and "Cross-cutting fail-closed posture". Replaces "Security considerations", "Privacy considerations" and "Known limitations". Adds §"Commit trust (v1.0.0+)": per-mode signer lists committed to the store (`ssh`, `gpg`, `keyless`), mode derived from the list in a commit's first parent, isolated verification, the `memforge sync` operation with ordered steps, failure reasons and exit codes, one local state key, first-sync pins, and an explicit list of what it does not protect. Adds the optional advisory fields `agent_session` and `on_behalf_of`. Marks `identity` and `signature` legacy (preserved, never verified or written). Retires integrity invariants 16 to 25. Every folder well-formed under v0.8.0 remains well-formed.
+- v2.0.0 , major bump (pending release): OKF bundle profile.
+  - Every folder is an OKF v0.3 bundle.
+  - MemForge keys move under the `x-memforge-` prefix, with bare `sensitivity` and `access` mirrors.
+  - Deprecated memories stay in place. `archive/` becomes `.archive/`.
+  - Recall and index generation default to an `internal` sensitivity ceiling.
+  - New migration operation (migrates on the first write after an upgrade, with revert) and export operation (the only sharing path).
+  - Tier 2 compares meaning, not text.
+
+  Major because a 1.0 reader cannot fully read a 2.0 folder. The bare label mirrors keep a 1.0 reader's sensitivity filtering correct.

@@ -1,0 +1,78 @@
+# Migrating to MemForge 2.0
+
+MemForge 2.0 makes every memory store an Open Knowledge Format (OKF) v0.3 bundle. OKF is a vendor-neutral format for knowledge as Markdown files with YAML frontmatter. Any OKF tool can now read your store: readers, MCP servers, graph viewers and agent-memory tools.
+
+**For most users there is nothing to do.** Upgrade the package. The next time MemForge writes to your store, it migrates the store in one verified commit. One command undoes it.
+
+## What changes in your files
+
+- **MemForge's own fields move under the `x-memforge-` prefix.** OKF reserves that prefix for producers. For example, `uid` becomes `x-memforge-uid` and `decision_topic` becomes `x-memforge-decision-topic`. Values don't change.
+- **MemForge writes OKF's fields for you, from its own.** For example, `status: stable` sits next to `x-memforge-status: active`. Edit the `x-memforge-` value, not the OKF one. MemForge rewrites an edited OKF value on the next save.
+- **`sensitivity` and `access` stay as they are and also get a prefixed copy.** Tools that only know 1.0 still read your labels correctly.
+- **Each folder gets an `index.md`.** `MEMORY.md` stays.
+- **`[[wikilinks]]` become normal Markdown links.** MemForge still reads wikilinks if you keep writing them.
+- **`archive/` becomes `.archive/`.** Superseded and dropped memories now stay where they are, marked deprecated for OKF tools, instead of moving into the archive.
+
+## What doesn't change
+
+Recall, resolve, audit, the DLP scan, the export gate and signed-commit trust all work the same way.
+
+## Two new defaults
+
+- **Recall leaves out memories labeled `restricted` or `privileged`.** Recall's default ceiling is now `internal`. To include more, pass `--sensitivity-max` or set `recall.sensitivity_max`.
+- **`MEMORY.md` and `index.md` leave out the same memories.** Set `index.sensitivity_max` to change this.
+
+## A word about labels
+
+MemForge's `sensitivity` and `access` labels are metadata, not locks. They control what MemForge itself does: recall, indexes, export and cloud dispatch. They don't stop a program on your machine from reading a file, and that was already true in 1.0.
+
+OKF tools don't know MemForge's labels. Your store is local data. **Don't point a tool that uploads, syncs or publishes bundles at your store.** To share, use export:
+
+```bash
+memforge export --okf --to ./my-share            # public memories only
+```
+
+Export copies only memories within the tier and only a short list of fields. It withholds the ids of everything it leaves out, and checks what it wrote before it finishes.
+
+## When the migration runs
+
+The migration runs on its own after a MemForge write when all of these hold:
+
+- the store has no git remote and no signer list, so it's used on one machine only;
+- `migrate.auto` isn't set to `false`;
+- your store passes audit and the DLP check, has no file named `index.md` or `log.md` (OKF reserves both), and has no two files whose names differ only by letter case.
+
+Otherwise the store stays on the 1.0 format and keeps working, and interactive commands tell you why. To see what the migration would do:
+
+```bash
+memforge migrate --dry-run
+```
+
+**Shared stores**, meaning those with a remote or a signer list, never migrate on their own:
+
+1. Upgrade every machine that syncs the store to 2.0, or to the 1.0.x release that recognizes 2.0 stores.
+2. On one machine, run `memforge migrate`. The commit is signed like any other.
+3. The other machines take it in with `memforge sync`.
+
+## How it stays safe
+
+- The migration is built and verified in a separate git worktree before your store is touched. If any check fails, your store is unchanged.
+- It's applied with a fast-forward that refuses to overwrite files you're in the middle of changing. If anything changed while it was building, it waits and tries again later.
+- The commit before it is tagged `memforge-pre-2.0`.
+- **One limit:** a program other than MemForge that writes to a memory file during the few seconds git takes to apply the migration could have that write overwritten. MemForge's own writers can't hit this, because they wait their turn. To rule it out entirely, run `memforge migrate` yourself while no agent session is open.
+
+## Undo
+
+```bash
+memforge migrate --revert
+```
+
+This converts every memory back to the 1.0 format, including memories you wrote after migrating. It moves deprecated memories back into `archive/` and restores links. It sets `migrate.auto: false`, so the store doesn't migrate again on the next write.
+
+Use 2.0 or the 1.0.x release to audit a store after a revert. Plain 1.0.0 doesn't recognize the migration commits.
+
+## Plain 1.0.0 on a 2.0 store
+
+It reads your labels correctly, thanks to the bare `sensitivity` and `access`. It doesn't understand the rest of the 2.0 format, and its audit isn't supported on a 2.0 store. Upgrade to 2.0, or to the 1.0.x recognition release, which is defined in the spec. It recognizes 2.0 stores and refuses to write to them.
+
+Read the "OKF bundle profile", "Migration operation" and "Export operation" sections of [the spec](../spec/SPEC.md) for the exact rules. The commands above are the reference CLI's; the spec defines the operations they run.

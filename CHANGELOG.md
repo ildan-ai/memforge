@@ -8,6 +8,17 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+### Changed
+
+- Spec 2.0.0 (pending release; no code yet): every MemForge folder becomes an Open Knowledge Format (OKF) v0.3 bundle.
+  - MemForge keys move under the `x-memforge-` prefix, and the OKF fields are computed from them. `sensitivity` and `access` are kept bare as well, so 1.x readers still see labels correctly.
+  - Deprecated memories stay in place, and `archive/` becomes `.archive/`.
+  - Recall and index generation default to an `internal` sensitivity ceiling.
+  - New migration operation: a 1.x folder migrates in one verified commit after the first write following an upgrade, and the revert converts back.
+  - New export operation: the only path for sharing content beyond the operator's own tools, defaulting to the `public` tier.
+  - Tier 2 audit compares meaning, not text.
+  - See `docs/migrating-to-2.0.md`.
+
 ## [1.0.0] - 2026-11-20
 
 **Major: commit trust replaces the in-repo trust model. Package 1.0.0 / spec 1.0.0 (was 0.8.0). Nothing to migrate: existing stores keep loading. See `docs/migrating-to-1.0.md`.**
