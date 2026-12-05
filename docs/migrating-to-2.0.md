@@ -10,7 +10,7 @@ MemForge 2.0 makes every memory store an Open Knowledge Format (OKF) v0.3 bundle
 - **MemForge writes OKF's fields for you, from its own.** For example, `status: stable` sits next to `x-memforge-status: active`. Edit the `x-memforge-` value, not the OKF one. MemForge rewrites an edited OKF value on the next save.
 - **`sensitivity` and `access` stay as they are and also get a prefixed copy.** Tools that only know 1.0 still read your labels correctly.
 - **Each folder gets an `index.md`.** `MEMORY.md` stays.
-- **`[[wikilinks]]` become normal Markdown links.** MemForge still reads wikilinks if you keep writing them.
+- **`[[wikilinks]]` stay as they are.** MemForge still reads `[[slug]]` links, and the links it writes itself are relative Markdown links. The one exception is a link into `.archive/`: it becomes plain text, because `.archive/` is outside the bundle.
 - **`archive/` becomes `.archive/`.** Superseded and dropped memories now stay where they are, marked deprecated for OKF tools, instead of moving into the archive.
 
 ## What doesn't change
