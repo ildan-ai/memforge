@@ -744,6 +744,9 @@ class TestSymlinkSafety:
             if os.name == "nt":
                 pytest.skip("cannot create symlinks on this platform")
             raise
+        # A repository can default to core.symlinks=false, which would
+        # check the link out as a plain file.
+        _git(git_lab, "config", "core.symlinks", "true")
         _git(git_lab, "add", "-A")
         _git(git_lab, "commit", "-q", "-m", "symlink index.md to outside")
 
