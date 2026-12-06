@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from memforge.bundle import read_memory
 from memforge.discovery import (
     SymlinkWriteRefused,
     read_bytes_no_follow,
@@ -67,7 +68,7 @@ SYNONYMS_REL_PATH = ".memforge/recall-synonyms.yaml"
 RACY_WINDOW_NS = 2_000_000_000
 
 LIVE_STATUSES = frozenset({"active", "proposed", "gated"})
-_ARCHIVE = "archive"
+_ARCHIVE_NAMES = frozenset({"archive", ".archive"})  # SPEC.md §"Archive folder (v2.0.0+)": for one minor release readers MUST accept both names.
 
 # Default recall budget + ranking weights. All implementation-defined per spec;
 # overridable at the CLI layer.
@@ -248,7 +249,8 @@ def _iter_memory_files(folder: Path):
     folder = Path(folder)
     for root, dirs, files in os.walk(folder, followlinks=False):
         # Prune reserved subtrees in place (top-down walk).
-        dirs[:] = [d for d in dirs if d not in (_ARCHIVE, ".memforge", ".git")]
+        # SPEC.md §"Archive folder (v2.0.0+)": prune both names for one minor release.
+        dirs[:] = [d for d in dirs if d not in _ARCHIVE_NAMES and d not in (".memforge", ".git")]
         root_path = Path(root)
         for fn in sorted(files):
             if not fn.endswith(".md") or fn == "MEMORY.md":
@@ -342,14 +344,29 @@ def build_index(folder: Path, synonyms: Optional[dict[str, list[str]]] = None) -
         fm, _body = _mf_parse(text)
         if not fm:
             continue
+        # SPEC.md §"Folder layout additions": generated index.md files are not
+        # memory entries (but still tracked in the manifest for staleness checks).
+        if Path(rel).name.lower() == "index.md" and "okf_version" in fm:
+            continue
+        # Resolve the frontmatter through the bundle reader so 2.0-form files
+        # (SPEC.md §"OKF bundle profile") with prefixed MemForge keys are read
+        # correctly: bare `status` holds an OKF projection while `x-memforge-status`
+        # holds the MemForge value. A 1.0-form file reads back unchanged.
+        r = read_memory(fm)
+        if r.unreadable:
+            # SPEC.md §"Reader rules (normative)", rule 5: an access label conflict
+            # makes the memory unreadable; recall must leave it out.
+            continue
+        v = r.values  # MemForge values keyed by 1.0 names, resolved per rules 1-7.
+
         # A field of the wrong YAML type (a list where text belongs) must not
         # abort the build for every other memory: a non-text status is not
         # live, a non-text uid falls back to the path, non-list tags are none.
-        status = fm.get("status", "active")
-        if not isinstance(status, str) or status not in LIVE_STATUSES:
+        status = str(v.get("status", "active"))
+        if status not in LIVE_STATUSES:
             continue
 
-        uid = fm.get("uid")
+        uid = v.get("uid")
         if not isinstance(uid, str) or not uid:
             uid = f"path:{rel}"
         if uid in entries:
@@ -362,24 +379,26 @@ def build_index(folder: Path, synonyms: Optional[dict[str, list[str]]] = None) -
                 dup += 1
                 uid = f"{base}#{dup}"
 
-        name = str(fm.get("name") or path.stem)
+        name = str(v.get("name") or path.stem)
+        # tags and description stay bare in both forms (SPEC.md §"Keys that stay bare");
+        # they are read from the raw frontmatter, not the resolved values.
         tags = fm.get("tags") or []
         if isinstance(tags, str):
             tags = [tags]
         if not isinstance(tags, list):
             tags = []
-        explicit = _as_str_list(fm.get("triggers"))
+        explicit = _as_str_list(v.get("triggers"))
 
         entries[uid] = {
             "uid": uid,
             "path": rel,
             "name": name,
             "desc": _normalize_desc(fm.get("description")),
-            "tier": str(fm.get("tier") or "index"),
-            "sensitivity": str(fm.get("sensitivity") or "internal").lower(),
-            "access": _access_labels(fm.get("access")),
-            "always": _as_bool(fm.get("always")),
-            "do_not_inject": _as_bool(fm.get("do_not_inject")),
+            "tier": str(v.get("tier") or "index"),
+            "sensitivity": str(r.sensitivity or "internal").lower(),
+            "access": _access_labels(r.access),
+            "always": _as_bool(v.get("always")),
+            "do_not_inject": _as_bool(v.get("do_not_inject")),
         }
         if entries[uid]["always"] and not entries[uid]["do_not_inject"]:
             always.append(uid)
