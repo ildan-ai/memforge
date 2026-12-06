@@ -10,22 +10,24 @@ import errno
 import io
 import os
 import stat
+import sys
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
-from memforge.paths import ARCHIVE_DIRNAME
+from memforge.paths import ARCHIVE_DIRNAMES
 
 
 def is_memory_file(path: Path, root: Optional[Path] = None) -> bool:
     """True iff path is a candidate memory file.
 
     Memory files are .md files that are NOT MEMORY.md (the index) and are
-    not under an archive/ subtree of the memory root.
+    not under an archive/ or .archive/ subtree of the memory root.
 
     The archive check is evaluated relative to ``root`` when supplied, so it
     matches the pruning done by :func:`walk_memory_files` (which prunes
-    archive/ only below the root). Without ``root``, the path is treated as
-    already-relative-to-root and any ``archive`` component rejects it.
+    archive/ and .archive/ only below the root). Without ``root``, the path is
+    treated as already-relative-to-root and any ``archive`` or ``.archive``
+    component rejects it.
 
     Passing ``root`` is REQUIRED for consistency when the memory root itself
     lives under a directory named ``archive`` (for example a partner storing
@@ -45,10 +47,10 @@ def is_memory_file(path: Path, root: Optional[Path] = None) -> bool:
         except ValueError:
             # path is not under root; fall back to the whole-path check.
             rel_parts = path.parts
-        if ARCHIVE_DIRNAME in rel_parts:
+        if any(p in ARCHIVE_DIRNAMES for p in rel_parts):
             return False
         return True
-    if ARCHIVE_DIRNAME in path.parts:
+    if any(p in ARCHIVE_DIRNAMES for p in path.parts):
         return False
     return True
 
@@ -91,13 +93,58 @@ def walk_md_files(root: Path, skip_dirs: Iterable[str] = ()) -> Iterator[Path]:
 def walk_memory_files(root: Path) -> Iterable[Path]:
     """Yield all memory files under root.
 
-    Prunes archive/ subtrees during the walk for efficiency. Skips MEMORY.md
-    indexes (those are emitted by memory-index-gen, not authored) and anything
+    Prunes archive/ and .archive/ subtrees during the walk for efficiency. Skips
+    MEMORY.md indexes (those are emitted by memory-index-gen, not authored) and anything
     reached through a symlink (see :func:`walk_md_files`).
     """
-    for path in walk_md_files(Path(root), skip_dirs=(ARCHIVE_DIRNAME,)):
+    for path in walk_md_files(Path(root), skip_dirs=ARCHIVE_DIRNAMES):
         if path.name != "MEMORY.md":
             yield path
+
+
+#: Basenames (compared case-insensitively) of the files a 2.0 folder generates.
+GENERATED_NAMES = frozenset({"index.md", "log.md"})
+
+
+def is_generated_name(name: str) -> bool:
+    """True iff ``name`` is a generated file name (index.md or log.md, any case).
+
+    A reader skips these only in a 2.0 folder: a 1.x folder may hold a memory
+    named index.md, so the name alone never hides a file there.
+    """
+    return name.lower() in GENERATED_NAMES
+
+
+def folder_form(root: str | os.PathLike[str]) -> str:
+    """Return ``"1.x"`` or ``"2.0"`` for the memory folder at ``root``.
+
+    A broken ``.memforge/config.yaml`` raises ``FolderFormatError``; it is never
+    swallowed here, so a writer refuses and a read-only reader decides how to warn.
+    """
+    # Imported here: bundle_migrate imports bundle, which imports cli._config,
+    # which imports this module.
+    from memforge.bundle_migrate import folder_format
+
+    return folder_format(Path(root))
+
+
+def folder_is_2_0(root: str | os.PathLike[str]) -> bool:
+    """Read-only wrapper over :func:`folder_form`: True iff ``root`` is a 2.0 folder.
+
+    A ``FolderFormatError`` writes one warning line to stderr and reads the
+    folder as 1.x, so a store with a broken config is never hidden silently.
+    Writers must call :func:`folder_form` instead and refuse on the error.
+    """
+    from memforge.bundle_migrate import FolderFormatError
+
+    try:
+        return folder_form(root) == "2.0"
+    except FolderFormatError as exc:
+        print(
+            f"memforge: warning: {exc}; reading {os.fspath(root)} as 1.x",
+            file=sys.stderr,
+        )
+        return False
 
 
 def access_error(path: str | os.PathLike[str]) -> Optional[OSError]:
