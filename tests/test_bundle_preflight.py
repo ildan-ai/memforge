@@ -1168,6 +1168,8 @@ class TestPathspecMetacharacters:
     )
     def test_pathspec_metachar(self, git_lab: Path, folder_name: str) -> None:
         """A folder named with pathspec metachars (mem[1], mem*) is handled."""
+        if os.name == "nt" and any(ch in folder_name for ch in '*?<>|:"'):
+            pytest.skip("name not allowed on Windows")
         store = git_lab / folder_name
         store.mkdir()
 

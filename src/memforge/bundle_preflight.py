@@ -166,7 +166,9 @@ def _is_within(child: str, parent: str) -> bool:
     is caught and returns False.
     """
     try:
-        return child == parent or os.path.commonpath([child, parent]) == parent
+        c = os.path.normcase(os.path.normpath(child))
+        p = os.path.normcase(os.path.normpath(parent))
+        return c == p or os.path.commonpath([c, p]) == p
     except ValueError:
         return False
 
