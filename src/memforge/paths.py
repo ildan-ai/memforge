@@ -27,6 +27,8 @@ import os
 from pathlib import Path
 
 ARCHIVE_DIRNAME = "archive"
+# SPEC.md section "Archive folder (v2.0.0+)": readers accept both names.
+ARCHIVE_DIRNAMES = ("archive", ".archive")
 MEMORY_PATH_ENV = "MEMFORGE_MEMORY_PATH"
 
 
