@@ -658,26 +658,31 @@ class TestCommonMarkCodeSpans:
 
     def test_long_alternating_backticks_returns_quickly(self) -> None:
         """2000 characters of alternating `a must not cause an infinite loop
-        in _compute_code_span_masks.  Use signal.alarm(5) on POSIX to abort
-        if it does; skip on non-POSIX platforms."""
-        import signal
-        import sys
+        in _compute_code_span_masks.  A daemon worker thread bounds the wait
+        so an infinite loop fails the test instead of hanging it."""
+        import threading
 
-        def _handler(_sig, _frame):
-            sys.exit(1)
+        text = "`a" * 1000
+        holder: list[LinkConversion | Exception] = []
 
-        old = signal.signal(signal.SIGALRM, _handler)
-        try:
-            signal.alarm(5)
-            text = "`a" * 1000
-            result = _convert(text, files={"archive/x.md"})
-            # No link was converted — the backtick runs are all length 1
-            # and never close, so they are literal.
-            assert result.text is text
-            assert result.changes == ()
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, old)
+        def worker() -> None:
+            try:
+                result = _convert(text, files={"archive/x.md"})
+                holder.append(result)
+            except Exception as exc:
+                holder.append(exc)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        t.join(timeout=5)
+        assert not t.is_alive(), "converter did not return within 5 seconds"
+        stored = holder[0]
+        if isinstance(stored, Exception):
+            raise stored
+        # No link was converted — the backtick runs are all length 1
+        # and never close, so they are literal.
+        assert stored.text is text
+        assert stored.changes == ()
 
 
 # ---------------------------------------------------------------------------
