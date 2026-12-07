@@ -43,6 +43,7 @@ from typing import Any, Optional
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import access_error, read_text_no_follow
 from memforge.frontmatter import has_frontmatter, parse
+from memforge.bundle_view import memory_view
 from memforge.recall import (
     DESC_MAX_CHARS,
     LIVE_STATUSES,
@@ -162,11 +163,24 @@ def _iter_live_memories(folder: Path) -> list[tuple[str, dict, str]]:
         fm, body = parse(text)
         if not fm:
             continue
+        rel = path.relative_to(folder).as_posix()
+        # A generated index.md is not a memory. Same rule as recall.build_index,
+        # so lint scores against the identical corpus.
+        if path.name.lower() == "index.md" and "okf_version" in fm:
+            continue
+        # Resolve 2.0-form frontmatter to the 1.0 names the scoring code reads. A
+        # 1.0-form file comes back as the same dict. An unreadable memory (an
+        # access label conflict) is left out, as recall leaves it out, so it can
+        # never be scored or reach a dispatcher.
+        view = memory_view(fm)
+        if view.unreadable:
+            continue
+        fm = view.fm
         status = fm.get("status", "active")
         # A status that is not text is kept so lint_folder can report it.
         if isinstance(status, str) and status not in LIVE_STATUSES:
             continue
-        out.append((path.relative_to(folder).as_posix(), fm, body))
+        out.append((rel, fm, body))
     return out
 
 
