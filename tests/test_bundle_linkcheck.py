@@ -552,17 +552,36 @@ def test_kind_mem(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _chmod_makes_unreadable(path: Path) -> bool:
+    """Remove all permissions from *path*; return True when it is now unreadable.
+
+    chmod 000 has no effect on Windows or for root on POSIX, so the caller
+    skips the test when the file can still be opened.
+    """
+    try:
+        os.chmod(path, 0o000)
+    except OSError:
+        return False
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError:
+        return True
+    return False
+
+
 def test_unreadable_file_reported(tmp_path: Path) -> None:
     """An unreadable live .md file is reported with kind 'file', line 1."""
     target = tmp_path / "unreadable.md"
     target.write_text("content", encoding="utf-8")
+    if not _chmod_makes_unreadable(target):
+        os.chmod(target, 0o644)
+        pytest.skip("file stays readable after chmod 000 (Windows or root)")
     try:
-        os.chmod(target, 0o000)
-    except PermissionError:
-        pytest.skip("cannot change permissions on this platform")
-    failures = check_links(tmp_path)
-    assert any(f.kind == "file" and f.reason == "unreadable" and f.line == 1 for f in failures)
-    os.chmod(target, 0o644)
+        failures = check_links(tmp_path)
+        assert any(f.kind == "file" and f.reason == "unreadable" and f.line == 1 for f in failures)
+    finally:
+        os.chmod(target, 0o644)
 
 
 # ---------------------------------------------------------------------------
