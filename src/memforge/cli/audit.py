@@ -22,11 +22,16 @@ from memforge._terminal import terminal_safe, visible
 from memforge.discovery import (
     SymlinkWriteRefused,
     access_error,
+    folder_form,
+    is_generated_name,
     read_text_no_follow,
     walk_md_files,
     write_text_inside,
 )
 from memforge.frontmatter import has_frontmatter, parse
+from memforge.paths import ARCHIVE_DIRNAMES
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_view import folder_uid_map, memory_view, uid_resolver
 from memforge.cli.index_gen import index_line_fields
 # S5: caps are single-sourced in memforge.constants so audit, validate, and
 # index-gen cannot drift (closes the 150-vs-180 split).
@@ -62,14 +67,15 @@ _BULLET_POINTER_RE = re.compile(r"^- \[")
 _BARE_POINTER_RE = re.compile(r"^- \[([^\]]+)\]\(([^)]+\.md)\)\s*$")
 
 
-def _disk_md_files(folder: Path) -> list[str]:
+def _disk_md_files(folder: Path, *, skip_generated: bool = False) -> list[str]:
     """Files comparable to MEMORY.md pointers.
 
     Returns top-level .md files (excluding MEMORY.md itself) plus rollup-
     subfolder README.md files. Per spec §"Rollup subfolders", a rollup
     README.md is a tier:index file that surfaces in the parent MEMORY.md;
-    detail-tier files inside the same subfolder do NOT. The archive/
-    subfolder is excluded from recursion.
+    detail-tier files inside the same subfolder do NOT. The archive/ and
+    .archive/ subfolders are excluded from recursion; with skip_generated,
+    generated index.md and log.md files are left out too.
 
     Returns sorted POSIX-relative paths (subfolder READMEs as
     "<topic>/README.md"). Symlinked files and folders are not part of the
@@ -77,11 +83,11 @@ def _disk_md_files(folder: Path) -> list[str]:
     """
     out: list[str] = []
     for p in sorted(folder.glob("*.md")):
-        if p.name == "MEMORY.md" or os.path.islink(p):
+        if p.name == "MEMORY.md" or os.path.islink(p) or (skip_generated and is_generated_name(p.name)):
             continue
         out.append(p.name)
     for sub in sorted(folder.iterdir()):
-        if not os.path.isdir(sub) or os.path.islink(sub) or sub.name == "archive":
+        if not os.path.isdir(sub) or os.path.islink(sub) or sub.name in ARCHIVE_DIRNAMES:
             continue
         readme = sub / "README.md"
         if os.path.isfile(readme) and not os.path.islink(readme):
@@ -90,7 +96,7 @@ def _disk_md_files(folder: Path) -> list[str]:
 
 
 def _parentless_rollup_subfolders(
-    folder: Path, reachable: Optional[set[str]] = None
+    folder: Path, reachable: Optional[set[str]] = None, *, skip_generated: bool = False
 ) -> list[tuple[str, int]]:
     """Subfolders holding UNREACHABLE .md files and no README.md rollup parent.
 
@@ -157,13 +163,15 @@ def _parentless_rollup_subfolders(
         # justification, so it is deliberately left alone.
         # (arch-review-critic finding, 2026-07-29: audit excluded only
         # `archive` while index_gen excluded `archive`, `.git`, `.memforge`.)
-        if sub.name == "archive" or sub.name.startswith("."):
+        if sub.name in ARCHIVE_DIRNAMES or sub.name.startswith("."):
             continue
         if os.path.isfile(sub / "README.md"):
             continue
         n = len([
             p for p in sub.glob("*.md")
-            if p.name != "README.md" and f"{sub.name}/{p.name}" not in seen
+            if p.name != "README.md"
+            and f"{sub.name}/{p.name}" not in seen
+            and not (skip_generated and is_generated_name(p.name))
         ])
         if n:
             out.append((sub.name, n))
@@ -226,7 +234,7 @@ def _extract_rollup_pointer_targets(text: str) -> set[str]:
 
 
 def _rollup_readme_gaps(
-    folder: Path, all_md_basenames: set[str]
+    folder: Path, all_md_basenames: set[str], *, skip_generated: bool = False
 ) -> list[tuple[str, list[str], list[str], bool]]:
     """For every rollup subfolder that HAS a README.md, compare the README's
     pointer set against its sibling detail-file set, in BOTH directions.
@@ -274,12 +282,16 @@ def _rollup_readme_gaps(
     for sub in sorted(folder.iterdir()):
         if not os.path.isdir(sub) or os.path.islink(sub):
             continue
-        if sub.name == "archive" or sub.name.startswith("."):
+        if sub.name in ARCHIVE_DIRNAMES or sub.name.startswith("."):
             continue
         readme = sub / "README.md"
         if not os.path.isfile(readme):
             continue
-        siblings = {p.name for p in sub.glob("*.md") if p.name != "README.md"}
+        siblings = {
+            p.name for p in sub.glob("*.md")
+            if p.name != "README.md"
+            and not (skip_generated and is_generated_name(p.name))
+        }
         try:
             text = read_text_no_follow(readme, root=folder)
         except (OSError, UnicodeDecodeError):
@@ -312,22 +324,22 @@ def _all_md_files_recursive(folder: Path) -> set[str]:
 
     Used to distinguish "pointer at truly-missing file" (integrity violation)
     from "pointer at subfolder detail file that exists but is non-canonical"
-    (health advisory). Excludes MEMORY.md and the top-level archive/
-    subfolder (matching `_files_to_audit` semantics; a nested folder named
-    "archive" deeper in the tree is NOT excluded).
+    (health advisory). Excludes MEMORY.md and the top-level archive/ and
+    .archive/ subfolders (matching `_files_to_audit` semantics; a nested folder
+    named "archive" deeper in the tree is NOT excluded).
     """
     out: set[str] = set()
     for p in walk_md_files(folder):
         if p.name == "MEMORY.md":
             continue
         rel = p.relative_to(folder)
-        if rel.parts and rel.parts[0] == "archive":
+        if rel.parts and rel.parts[0] in ARCHIVE_DIRNAMES:
             continue
         out.add(rel.as_posix())
     return out
 
 
-def _files_to_audit(folder: Path) -> list[str]:
+def _files_to_audit(folder: Path, *, skip_generated: bool = False) -> list[str]:
     """All files whose frontmatter must be validated.
 
     Per spec §"Rollup subfolders": "Audit tools MUST recurse into rollup
@@ -337,6 +349,8 @@ def _files_to_audit(folder: Path) -> list[str]:
     plus every .md file inside any first-level subfolder (excluding
     archive/). The orphan-pointer check still runs against
     `_disk_md_files()`, which only includes pointer-comparable files.
+    Both archive spellings (archive/, .archive/) are excluded; generated
+    index.md and log.md are left out when skip_generated is set.
 
     Depth contract: this is intentionally ONE level deep (top-level + first-
     level subfolder), because the spec §"Rollup subfolders" rollup model is a
@@ -354,14 +368,14 @@ def _files_to_audit(folder: Path) -> list[str]:
     """
     out: list[str] = []
     for p in sorted(folder.glob("*.md")):
-        if p.name == "MEMORY.md" or os.path.islink(p):
+        if p.name == "MEMORY.md" or os.path.islink(p) or (skip_generated and is_generated_name(p.name)):
             continue
         out.append(p.name)
     for sub in sorted(folder.iterdir()):
-        if not os.path.isdir(sub) or os.path.islink(sub) or sub.name == "archive":
+        if not os.path.isdir(sub) or os.path.islink(sub) or sub.name in ARCHIVE_DIRNAMES:
             continue
         for p in sorted(sub.glob("*.md")):
-            if os.path.islink(p):
+            if os.path.islink(p) or (skip_generated and is_generated_name(p.name)):
                 continue
             out.append(f"{sub.name}/{p.name}")
     # A folder the walk cannot list, at any depth, is audited as a file it
@@ -371,7 +385,7 @@ def _files_to_audit(folder: Path) -> list[str]:
     listed = set(out)
     for p in walk_md_files(folder):
         rel = p.relative_to(folder)
-        if rel.parts[0] == "archive" or rel.as_posix() in listed:
+        if rel.parts[0] in ARCHIVE_DIRNAMES or rel.as_posix() in listed or (skip_generated and is_generated_name(p.name)):
             continue
         if os.path.isdir(p) or access_error(p):
             out.append(rel.as_posix())
@@ -616,6 +630,21 @@ def audit_target(
     orphan_files: list[str] = []
     orphan_ptrs: list[str] = []
 
+    # A 2.0 folder generates index.md / log.md files that are not memories, and
+    # spells its archive `.archive/`. A broken config is reported, not guessed:
+    # the folder is audited as 1.x so the rest of the report still appears.
+    two_oh = False
+    try:
+        two_oh = folder_form(target) == "2.0"
+    except FolderFormatError as exc:
+        violations.append(
+            f".memforge/config.yaml: {exc}; the folder is audited as 1.x"
+        )
+
+    # One pass over the folder so a projected superseded_by path resolves to the
+    # replacement's uid, not to its file stem. A 1.x folder never needs it.
+    uid_map = folder_uid_map(target) if two_oh else {}
+
     type_counts = {"user": 0, "feedback": 0, "project": 0, "reference": 0, "other": 0}
     sens_counts = {"public": 0, "internal": 0, "restricted": 0, "privileged": 0, "missing": 0}
     missing_sens_files: list[str] = []
@@ -689,7 +718,7 @@ def audit_target(
         if n > 1:
             violations.append(f"Duplicate pointer in MEMORY.md: {p}")
     pointer_set = set(pointers)
-    disk_set = set(_disk_md_files(target))
+    disk_set = set(_disk_md_files(target, skip_generated=two_oh))
     all_md_set = _all_md_files_recursive(target)
     all_md_basenames = {Path(p).name for p in all_md_set}
 
@@ -698,7 +727,7 @@ def audit_target(
     # every file in such a subfolder is unreachable from MEMORY.md, which is
     # exactly the loss the orphan checks exist to catch (spec §"Folder layout":
     # README.md is "Required when subfolder exists").
-    for sub_name, n_files in _parentless_rollup_subfolders(target, pointer_set):
+    for sub_name, n_files in _parentless_rollup_subfolders(target, pointer_set, skip_generated=two_oh):
         violations.append(
             f"Rollup subfolder missing README.md: {sub_name}/ "
             f"({n_files} file(s) unreachable from MEMORY.md)"
@@ -710,7 +739,7 @@ def audit_target(
     # omits some siblings' pointers therefore passed with zero violations until
     # this check existed: the exact gap the parentless check does not cover.
     for sub_name, unreachable, dangling, unreadable in _rollup_readme_gaps(
-        target, all_md_basenames
+        target, all_md_basenames, skip_generated=two_oh
     ):
         if unreadable:
             violations.append(
@@ -756,7 +785,7 @@ def audit_target(
     stale_cutoff = now.timestamp() - (stale_days * 86400)
     ledger = _read_ledger(target)
 
-    for fname in _files_to_audit(target):
+    for fname in _files_to_audit(target, skip_generated=two_oh):
         fpath = target / fname
         try:
             text = read_text_no_follow(fpath, root=target)
@@ -781,6 +810,30 @@ def audit_target(
                 "(check for unquoted special chars, unbalanced quotes, etc.)"
             )
             continue
+
+        # Resolve 2.0 form to the 1.0 names the checks below read. A 1.0-form
+        # file comes back as the same object, so 1.x output is unchanged.
+        view = memory_view(
+            fm, path_to_uid=uid_resolver(uid_map, fname) if two_oh else None
+        )
+        if view.unreadable:
+            # Two access labels that disagree cannot be resolved without making
+            # up a policy; every other check on this file would stack on top of
+            # a blocker that needs a human decision.
+            violations.append(
+                f"{fname}: access_label_conflict: 'access' and 'x-memforge-access' "
+                "disagree, so the memory is unreadable to recall, index generation "
+                "and export"
+            )
+            continue
+        fm = view.fm
+        if view.result is not None:
+            for finding in view.result.findings:
+                if finding.level == "WARN":
+                    health.append(
+                        f"{fname}: {finding.code} on '{finding.key}': a bare key "
+                        "differs from its x-memforge- form; the prefixed value is used"
+                    )
 
         # A list or mapping where one text value belongs cannot be looked up
         # in the enums below, and no check on this file means anything until
@@ -999,7 +1052,16 @@ def audit_target(
         print()
 
     # ---- --add-defaults: insert sensitivity: internal where missing ----
-    if add_defaults and missing_sens_files:
+    if add_defaults and two_oh:
+        # A bare `sensitivity` written into a canonical 2.0 file would break its
+        # form (rule 6 moves it under the prefix on the next write); until the
+        # writers are 2.0-aware, refuse rather than corrupt the file.
+        print(
+            f"memory-audit: --add-defaults does not write 2.0 folders yet; "
+            f"nothing was changed in {visible(target)}",
+            file=sys.stderr,
+        )
+    elif add_defaults and missing_sens_files:
         print(f"  --add-defaults: {len(missing_sens_files)} file(s) missing sensitivity field")
         for f in missing_sens_files:
             print(f"    - {visible(f)}")
