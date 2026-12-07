@@ -33,10 +33,11 @@ from typing import Iterable, Optional
 
 from memforge._terminal import terminal_safe
 from memforge._programs import ProgramInFolder, find_program_outside
+from memforge.bundle_view import memory_view
 from memforge.cli._llm_dispatch import is_local_dispatcher
 from memforge.cli.audit import audit_target
-from memforge.discovery import access_error, read_text_no_follow, walk_md_files
-from memforge.paths import default_memory_paths
+from memforge.discovery import access_error, folder_is_2_0, is_generated_name, read_text_no_follow, walk_md_files
+from memforge.paths import ARCHIVE_DIRNAMES, default_memory_paths
 
 
 # ---------- queue file location ----------
@@ -276,6 +277,7 @@ def _build_rule_catalog(targets: list[Path]) -> list[str]:
     for target in targets:
         if not os.path.isdir(target):
             continue
+        skip_generated = folder_is_2_0(target)
         for md in sorted(walk_md_files(target)):
             if md.name == "MEMORY.md":
                 continue
@@ -283,7 +285,9 @@ def _build_rule_catalog(targets: list[Path]) -> list[str]:
                 rel = md.relative_to(target)
             except ValueError:
                 continue
-            if rel.parts and rel.parts[0] == "archive":
+            if rel.parts and rel.parts[0] in ARCHIVE_DIRNAMES:
+                continue
+            if skip_generated and is_generated_name(md.name):
                 continue
             try:
                 text = read_text_no_follow(md, root=target)
@@ -292,6 +296,10 @@ def _build_rule_catalog(targets: list[Path]) -> list[str]:
             if not has_frontmatter(text):
                 continue
             fm, _ = parse(text)
+            view = memory_view(fm)
+            if view.unreadable:
+                continue
+            fm = view.fm
             desc = str(fm.get("description", "")).strip()
             name = str(fm.get("name", "")).strip()
             if desc and name and desc not in seen:
