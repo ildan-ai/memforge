@@ -408,7 +408,6 @@ def _compute_competing_claims(
 
 
 def _superseded_by_path(
-    relpath: str,
     fm: dict,
     uid_to_relpath: dict[str, str],
 ) -> str | None:
@@ -416,8 +415,12 @@ def _superseded_by_path(
 
     When ``values.get("status") == "superseded"`` and
     ``values.get("superseded_by")`` is a non-empty list, take its first uid.
-    If the uid maps to a relpath not under ``archive/``, return a POSIX
-    relative path from the memory's folder to the target.  Otherwise None.
+    If the uid maps to a relpath, return the target's POSIX path relative
+    to the bundle root (the built folder), with no leading slash: the
+    projection adds the leading slash, and OKF resolves a leading-slash
+    value from the bundle root.  Return None when status is not
+    ``superseded``, there is no usable first uid, the uid is unknown, or
+    the target is under ``archive/`` or ``.archive/``.
     """
     r = read_memory(fm)
     if r.values.get("status") != "superseded":
@@ -433,8 +436,7 @@ def _superseded_by_path(
         return None
     if target_rel.startswith("archive/") or target_rel.startswith(".archive/"):
         return None
-    source_dir = posixpath.dirname(relpath) or "."
-    return posixpath.relpath(target_rel, source_dir)
+    return target_rel
 
 
 def _edit_config(built: Path) -> bool:
@@ -746,7 +748,7 @@ def build(folder: Path) -> Iterator[BuiltTree]:
                 continue
 
             # Compute superseded_by_path for B2.
-            sb_path = _superseded_by_path(relpath, fm, uid_map)
+            sb_path = _superseded_by_path(fm, uid_map)
 
             # Competing claim.
             r = read_memory(fm)

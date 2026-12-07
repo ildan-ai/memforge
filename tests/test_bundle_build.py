@@ -564,6 +564,13 @@ class TestIndexMd:
             )
 
 
+def _okf_superseded_by(path: Path) -> object:
+    """Return the superseded_by value from a built file's frontmatter."""
+    text = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(text.split("---", 2)[1])
+    return data.get("superseded_by")
+
+
 class TestSupersededBy:
     """Superseded memories get a superseded_by path when the replacement is live."""
 
@@ -635,6 +642,82 @@ class TestSupersededBy:
             assert "superseded_by:" not in text, (
                 "bare superseded_by: key present despite archived replacement"
             )
+
+
+    def test_subfolder_memory_superseded_by_sibling(self, git_lab: Path) -> None:
+        """superseded_by is a bundle-root path: a leading slash resolves from the root."""
+        store = _make_1x_store(git_lab)
+        (store / "topic").mkdir()
+        _write_memory(
+            store, "topic/a.md",
+            name="A", description="Replacement", type="reference",
+            uid="mem-2024-05-01-a", status="active",
+        )
+        _write_memory(
+            store, "topic/b.md",
+            name="B", description="Old", type="reference",
+            uid="mem-2024-05-02-b", status="superseded",
+            superseded_by=["mem-2024-05-01-a"],
+        )
+        _git(git_lab, "add", "-A")
+        _git(git_lab, "commit", "-q", "-m", "add topic memories")
+        with build(store) as bt:
+            assert _okf_superseded_by(bt.folder / "topic" / "b.md") == "/topic/a.md"
+
+    def test_subfolder_memory_superseded_by_other_subfolder(self, git_lab: Path) -> None:
+        """superseded_by is a bundle-root path: a leading slash resolves from the root."""
+        store = _make_1x_store(git_lab)
+        (store / "other").mkdir()
+        (store / "topic").mkdir()
+        _write_memory(
+            store, "other/x.md",
+            name="X", description="Replacement", type="reference",
+            uid="mem-2024-05-03-x", status="active",
+        )
+        _write_memory(
+            store, "topic/b.md",
+            name="B", description="Old", type="reference",
+            uid="mem-2024-05-02-b", status="superseded",
+            superseded_by=["mem-2024-05-03-x"],
+        )
+        _git(git_lab, "add", "-A")
+        _git(git_lab, "commit", "-q", "-m", "add cross-subfolder memories")
+        with build(store) as bt:
+            assert _okf_superseded_by(bt.folder / "topic" / "b.md") == "/other/x.md"
+
+    def test_root_memory_superseded_by_root_memory(self, git_lab: Path) -> None:
+        """superseded_by is a bundle-root path: a leading slash resolves from the root."""
+        store = _make_1x_store(git_lab)
+        _write_memory(
+            store, "superseded_test.md",
+            name="Superseded", description="Old", type="reference",
+            uid="mem-2024-01-01-superseded", status="superseded",
+            superseded_by=["mem-2024-01-01-one"],
+        )
+        _git(git_lab, "add", "-A")
+        _git(git_lab, "commit", "-q", "-m", "add superseded root memory")
+        with build(store) as bt:
+            assert _okf_superseded_by(bt.folder / "superseded_test.md") == "/feedback_one.md"
+
+    def test_superseded_by_path_with_space_is_percent_encoded(self, git_lab: Path) -> None:
+        """superseded_by is a bundle-root path: a leading slash resolves from the root."""
+        store = _make_1x_store(git_lab)
+        (store / "topic").mkdir()
+        _write_memory(
+            store, "topic/My File.md",
+            name="My File", description="Replacement", type="reference",
+            uid="mem-2024-05-04-space", status="active",
+        )
+        _write_memory(
+            store, "topic/b.md",
+            name="B", description="Old", type="reference",
+            uid="mem-2024-05-02-b", status="superseded",
+            superseded_by=["mem-2024-05-04-space"],
+        )
+        _git(git_lab, "add", "-A")
+        _git(git_lab, "commit", "-q", "-m", "add spaced filename memories")
+        with build(store) as bt:
+            assert _okf_superseded_by(bt.folder / "topic" / "b.md") == "/topic/My%20File.md"
 
 
 class TestCompetingClaims:
