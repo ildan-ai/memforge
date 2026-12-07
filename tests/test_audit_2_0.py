@@ -51,13 +51,34 @@ def _with_index(pair_folder_one: Path, *folders: Path) -> None:
         (folder / "MEMORY.md").write_text(text, encoding="utf-8", newline="\n")
 
 
+# Findings only a 2.0 folder can have (the invariants 29 to 31 check and the ceiling notes);
+# the 1.x audit has no counterpart, so the migration comparison leaves them out.
+_INVARIANT_FINDING_MARKERS = (
+    "label_mirror_mismatch",
+    "projection_drift",
+    "index_ceiling_raised",
+    "recall_ceiling_raised",
+    "MEMORY.md leaves out",
+)
+
+
+def _is_invariant_finding(text: str) -> bool:
+    return any(marker in text for marker in _INVARIANT_FINDING_MARKERS)
+
+
 def _core(blob: dict) -> dict:
     # The comparable part of a blob. The concurrency pass's entries are dropped
     # from both lists: its health text embeds the folder path and its violations
     # belong to a separate reader.
     return {
-        "violations": [v for v in blob["violations"] if not v.startswith("[v0.4")],
-        "health": [h for h in blob["health"] if not h.startswith("[v0.4")],
+        "violations": [
+            v for v in blob["violations"]
+            if not v.startswith("[v0.4") and not _is_invariant_finding(v)
+        ],
+        "health": [
+            h for h in blob["health"]
+            if not h.startswith("[v0.4") and not _is_invariant_finding(h)
+        ],
         "file_count": blob["file_count"],
         "types": dict(blob["types"]),
         "orphan_files": list(blob["orphan_files"]),
