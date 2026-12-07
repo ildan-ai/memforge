@@ -35,6 +35,8 @@ from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program, refuse_inside
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_write import TwoOhWriteRefused, refuse_if_2_0
 from memforge.cli._concurrency_audit import _is_valid_slug
 from memforge.discovery import (
     copy_file_inside,
@@ -279,6 +281,11 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
     if found is None:
         sys.stderr.write(f"error: folder not found: {folder}\n")
         return 2
+    try:
+        refuse_if_2_0(folder, "memory-rollup create")
+    except (TwoOhWriteRefused, FolderFormatError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
     # --slug becomes both a directory name (folder / slug) and is interpolated
     # into the generated README frontmatter, so it must pass the canonical slug
     # pipeline before any path interpolation. Without this a traversal slug
@@ -497,6 +504,11 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
         return 2
     if not present:
         sys.stderr.write(f"error: no rollup history at {history_dir}\n")
+        return 2
+    try:
+        refuse_if_2_0(folder, "memory-rollup undo")
+    except (TwoOhWriteRefused, FolderFormatError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
         return 2
     try:
         matches = _history_by_age(history_dir, f"*-{slug}.json", newest_first=True)

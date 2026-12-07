@@ -30,6 +30,8 @@ from pathlib import Path
 
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
 from memforge._terminal import terminal_safe, visible
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_write import TwoOhWriteRefused, refuse_if_2_0
 from memforge.discovery import (
     copy_file_inside,
     read_text_no_follow,
@@ -192,6 +194,12 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.isdir(target):
         print(f"error: target directory missing: {visible(target)}", file=sys.stderr)
         return 2
+    for folder in (source, target):
+        try:
+            refuse_if_2_0(folder, "memory-promote")
+        except (TwoOhWriteRefused, FolderFormatError) as exc:
+            print(f"error: {visible(exc)}", file=sys.stderr)
+            return 2
 
     src_file = source / filename
     tgt_file = target / filename

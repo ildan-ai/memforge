@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_write import TwoOhWriteRefused, refuse_if_2_0
 from memforge.discovery import (
     LinkReadRefused,
     SymlinkWriteRefused,
@@ -318,8 +320,11 @@ def apply_change(path: Path, additions: dict, root: Optional[Path] = None) -> bo
 
     ``root`` is the memory folder the file was found in; the read and the
     write are held inside it. It defaults to the file's own folder.
+
+    Raises TwoOhWriteRefused on a 2.0 folder.
     """
     folder = path.parent if root is None else root
+    refuse_if_2_0(folder, "memory-frontmatter-backfill --apply")
     try:
         text = read_text_no_follow(path, root=folder)
     except LinkReadRefused as exc:
@@ -354,6 +359,15 @@ def apply_change(path: Path, additions: dict, root: Optional[Path] = None) -> bo
 
 
 def cmd_run(folders: list[Path], apply: bool, limit: int) -> int:
+    if apply:
+        for folder in folders:
+            if not os.path.exists(folder):
+                continue
+            try:
+                refuse_if_2_0(folder, "memory-frontmatter-backfill --apply")
+            except (TwoOhWriteRefused, FolderFormatError) as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                return 2
     total_files = 0
     total_changed = 0
     total_would_change = 0
