@@ -45,8 +45,18 @@ from memforge.constants import (
     VALID_STATUSES,
     VALID_TIERS,
 )
-from memforge.discovery import access_error, read_text_no_follow, walk_md_files
+from memforge.bundle import canonical_frontmatter, project_okf, read_memory
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_view import memory_view
+from memforge.discovery import (
+    access_error,
+    folder_form,
+    is_generated_name,
+    read_text_no_follow,
+    walk_md_files,
+)
 from memforge.frontmatter import parse, validate_frontmatter
+from memforge.paths import ARCHIVE_DIRNAMES
 
 
 # Required v0.4 frontmatter fields on a memory file (not the MEMORY.md index or
@@ -80,14 +90,56 @@ def _is_memory_md(path: Path) -> bool:
     return path.name == "MEMORY.md"
 
 
-def _is_memory_file(path: Path) -> bool:
+def _enclosing_root(path: Path, root: Optional[Path]) -> Optional[Path]:
+    """A file named on the command line has no walk root, so its store is the
+    nearest folder with a config."""
+    if root is not None:
+        return root
+    for parent in path.absolute().parents:
+        if os.path.isfile(parent / ".memforge" / "config.yaml"):
+            return parent
+    return None
+
+
+def _is_memory_file(path: Path, two: bool = False, root: Optional[Path] = None) -> bool:
     """A memory file carries frontmatter + required fields. The index and rollup
-    README.md indexes do not, and anything under archive/ is exempt."""
+    README.md indexes do not, and anything under archive/ is exempt. In a 2.0
+    folder the generated index and log files and the dotted archive folder --
+    when it lies below the store root -- are exempt too."""
     if path.name in _NON_MEMORY_BASENAMES:
         return False
     if "archive" in path.parts:
         return False
+    if two and is_generated_name(path.name):
+        return False
+    try:
+        below = path.absolute().relative_to(root).parts[:-1] if root is not None else ()
+    except ValueError:
+        below = ()
+    if two and ARCHIVE_DIRNAMES[1] in below:
+        return False
     return path.suffix == ".md"
+
+
+def _check_canonical_form(path: Path, fm: dict[str, Any], findings: list[Finding]) -> None:
+    """A file in a 2.0 folder carries MemForge state under the prefixed keys and
+    only the OKF projection keys bare; this compares key sets because the
+    projection values depend on the whole group."""
+    result = read_memory(dict(fm))
+    if result.unreadable:
+        return
+    canon = canonical_frontmatter(
+        result, project_okf(result, superseded_by_path="x", competing_claim=False)
+    )
+    # The superseded_by projection depends on where the replacement lives, so it
+    # is left out of the comparison.
+    differ = sorted(str(k) for k in (set(fm) ^ set(canon)) - {"superseded_by"})
+    if differ:
+        findings.append(Finding(
+            str(path), "warn", "non_canonical_form",
+            "not in canonical 2.0 form; keys that differ from the canonical set: "
+            + ", ".join(differ[:8]),
+        ))
 
 
 def _check_index_caps(path: Path, text: str, findings: list[Finding]) -> None:
@@ -170,12 +222,22 @@ def validate_file(path: Path, root: Optional[Path] = None) -> list[Finding]:
         return findings
 
     # SOFT checks.
+    top = _enclosing_root(path, root)
+    try:
+        two = top is not None and folder_form(top) == "2.0"
+    except FolderFormatError as exc:
+        return [Finding(str(path), "error", "folder_format", f"cannot read the folder format: {exc}")]
     if _is_memory_md(path):
         _check_index_caps(path, text, findings)
-    elif _is_memory_file(path):
+    elif _is_memory_file(path, two, top):
         fm, _body = parse(text)
-        _check_required_fields(path, fm, findings)
-
+        view = memory_view(fm)
+        if view.unreadable:
+            findings.append(Finding(str(path), "error", "access_label_conflict", "the access labels conflict, so this memory cannot be read or written"))
+            return findings
+        _check_required_fields(path, view.fm, findings)
+        if two:
+            _check_canonical_form(path, fm, findings)
     return findings
 
 
@@ -186,7 +248,7 @@ def _iter_target_files(
     found by walking (None for a file named on the command line).
 
     Explicit FILE positionals win (validate exactly those). Otherwise walk each
-    --path dir (or the default memory roots) for *.md, skipping archive/."""
+    --path dir (or the default memory roots) for *.md, skipping archive/ and .archive/."""
     if explicit_files:
         return [(f.expanduser(), None) for f in explicit_files]
 
@@ -205,7 +267,7 @@ def _iter_target_files(
         if not os.path.isdir(root) and access_error(root) is None:
             continue
         for f in sorted(walk_md_files(root)):
-            if "archive" in f.parts:
+            if "archive" in f.parts or any(part in ARCHIVE_DIRNAMES for part in f.relative_to(root).parts[:-1]):
                 continue
             out.append((f, root))
     return out
