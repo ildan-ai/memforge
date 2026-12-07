@@ -12,7 +12,7 @@ import dataclasses
 
 import pytest
 
-from memforge.bundle_view import is_2_0_form, memory_view
+from memforge.bundle_view import folder_uid_map, is_2_0_form, memory_view, uid_resolver
 from memforge.frontmatter import parse
 from tests._two_oh import MEMORIES, make_mixed, make_pair
 
@@ -169,3 +169,127 @@ def test_view_is_frozen():
     view = memory_view({"name": "A"})
     with pytest.raises(dataclasses.FrozenInstanceError):
         view.unreadable = True  # type: ignore[misc]
+
+
+def test_resolver_gives_the_winner_uid_not_the_stem(tmp_path):
+    pair = make_pair(tmp_path)
+    uid_map = folder_uid_map(pair.two)
+    path = pair.two / "decision_b.md"
+    fm, _body = parse(path.read_text(encoding="utf-8"))
+    view = memory_view(fm, path_to_uid=uid_resolver(uid_map, "decision_b.md"))
+    assert view.fm["superseded_by"] == ["u-a"]
+    assert not any(f.code == "lifecycle_bare_conflict" for f in view.result.findings)
+    default = memory_view(fm)
+    assert any(
+        f.code == "lifecycle_bare_conflict" and f.key == "superseded_by"
+        for f in default.result.findings
+    )
+
+
+def test_folder_uid_map(tmp_path):
+    pair = make_pair(tmp_path)
+    m = folder_uid_map(pair.two)
+    assert m["decision_a.md"] == "u-a"
+    assert m[".archive/old_f.md"] == "u-f"
+    assert m["topic/inner_h.md"] == "u-h"
+    assert "index.md" not in m
+    assert "topic/index.md" not in m
+    for key in m:
+        assert "\\" not in key
+    assert folder_uid_map(pair.one)["archive/old_f.md"] == "u-f"
+
+
+def test_resolver_paths():
+    m = {
+        "a/x.md": "u-x",
+        "y.md": "u-y",
+        "a/sub/z.md": "u-z",
+        "topic/a.md": "u-ta",
+        "a.md": "u-ra",
+        ".archive/old.md": "u-o",
+    }
+    r = uid_resolver(m, "a/w.md")
+    assert r("x.md") == "u-x"
+    assert r("sub/z.md") == "u-z"
+    assert r("../y.md") == "u-y"
+    assert r("./x.md") == "u-x"
+    assert r("/y.md") == "u-y"
+    assert r("/a/x.md") == "u-x"
+    # A leading slash is from the root only: "/x.md" is not "a/x.md".
+    assert r("/x.md") is None
+    assert r("missing.md") is None
+    assert r("../../y.md") is None
+    assert r("/../y.md") is None
+    assert r("") is None
+    assert r("/a\\x.md") is None
+    assert r("//y.md") is None
+    t = uid_resolver(m, "topic/new.md")
+    assert t("/topic/a.md") == "u-ta"
+    assert t("a.md") == "u-ta"
+    # "/a.md" is the root file, never topic/a.md.
+    assert t("/a.md") == "u-ra"
+    assert uid_resolver(m, "b.md")("/.archive/old.md") == "u-o"
+    assert uid_resolver(m, "b.md")("../y.md") is None
+
+
+def test_subfolder_memory_resolves_a_rooted_path_from_the_root(tmp_path):
+    pair = make_pair(tmp_path)
+    uid_map = folder_uid_map(pair.two)
+    fm = {
+        "x-memforge-uid": "u-new",
+        "x-memforge-status": "superseded",
+        "x-memforge-superseded-by": ["u-a"],
+        "status": "deprecated",
+        "superseded_by": "/decision_a.md",
+    }
+    view = memory_view(fm, path_to_uid=uid_resolver(uid_map, "topic/new.md"))
+    assert view.fm["superseded_by"] == ["u-a"]
+    assert not any(f.code == "lifecycle_bare_conflict" for f in view.result.findings)
+    fm2 = {
+        "x-memforge-uid": "u-new2",
+        "x-memforge-status": "superseded",
+        "x-memforge-superseded-by": ["u-a"],
+        "status": "deprecated",
+        "superseded_by": "../decision_a.md",
+    }
+    view2 = memory_view(fm2, path_to_uid=uid_resolver(uid_map, "topic/new.md"))
+    assert view2.fm["superseded_by"] == ["u-a"]
+    assert not any(f.code == "lifecycle_bare_conflict" for f in view2.result.findings)
+
+
+def test_percent_encoded_target_resolves():
+    m = {"a b.md": "u-ab"}
+    fm = {
+        "x-memforge-uid": "u",
+        "x-memforge-status": "superseded",
+        "x-memforge-superseded-by": ["u-ab"],
+        "status": "deprecated",
+        "superseded_by": "/a%20b.md",
+    }
+    view = memory_view(fm, path_to_uid=uid_resolver(m, "c.md"))
+    assert not any(f.code == "lifecycle_bare_conflict" for f in view.result.findings)
+
+
+def test_missing_target_falls_back_to_the_stem_default():
+    m = {}
+    fm = {
+        "x-memforge-uid": "u",
+        "x-memforge-status": "superseded",
+        "x-memforge-superseded-by": ["u-a"],
+        "status": "deprecated",
+        "superseded_by": "/gone.md",
+    }
+    view = memory_view(fm, path_to_uid=uid_resolver(m, "c.md"))
+    assert any(
+        f.code == "lifecycle_bare_conflict" and f.key == "superseded_by"
+        for f in view.result.findings
+    )
+    assert view.fm["superseded_by"] == ["u-a"]
+
+
+def test_1_0_form_ignores_the_resolver():
+    fm = {"name": "A"}
+    calls: list[str] = []
+    view = memory_view(fm, path_to_uid=lambda p: calls.append(p))  # type: ignore[arg-type, return-value]
+    assert view.fm is fm
+    assert calls == []
