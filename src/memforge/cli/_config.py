@@ -213,17 +213,26 @@ def parse_frontmatter_sensitivity(text: str) -> tuple[bool, str]:
     canonical parser on flow-style (`{name: x, type: user}`) and quoted
     (`sensitivity: "restricted"`) frontmatter, opening a
     ``sensitivity_label_mismatch`` evasion (closes config-01).
+
+    The parsed frontmatter is first resolved through ``memory_view``, so a
+    2.0-form memory (prefixed ``x-memforge-name`` and
+    ``x-memforge-sensitivity``) is classified like its 1.0 form, and a bare
+    and a prefixed sensitivity that differ resolve to the higher one.
     """
     from memforge.frontmatter import parse as _mf_parse
+    from memforge.bundle_view import memory_view as _memory_view
 
     fm, _ = _mf_parse(text)
     if not isinstance(fm, dict) or not fm:
         return (False, "internal")
 
-    is_memforge = ("name" in fm) and ("type" in fm)
+    view = _memory_view(fm)
+    resolved = view.fm
+
+    is_memforge = ("name" in resolved) and ("type" in resolved)
 
     sens = "internal"
-    declared = fm.get("sensitivity")
+    declared = resolved.get("sensitivity")
     if isinstance(declared, str) and declared in TIER_ORDER:
         sens = declared
     return (is_memforge, sens)

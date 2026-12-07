@@ -720,11 +720,11 @@ def _detect_secrets_on_staged(
 
 def memory_folder_files() -> list[tuple[Path, Path]]:
     """Every file to scan in the default memory folders, with its folder."""
-    from memforge.paths import default_memory_paths
+    from memforge.paths import ARCHIVE_DIRNAMES, default_memory_paths
 
     out: list[tuple[Path, Path]] = []
     folders: list[Path] = list(default_memory_paths())
-    skip = {"archive", ".git", "__pycache__"}
+    skip = {*ARCHIVE_DIRNAMES, ".git", "__pycache__"}
     for folder in folders:
         if not os.path.exists(folder) and access_error(folder) is None:
             continue
