@@ -140,6 +140,40 @@ def _lock_windows(lock_file) -> None:
             time.sleep(0.01)
 
 
+_LOCK_OPEN_ATTEMPTS = 8
+
+
+def _open_lock_at(dfd: int) -> int:
+    """Open ``write.lock`` relative to *dfd*, creating it on first use.
+
+    A plain ``O_CREAT`` open under a directory descriptor can raise
+    ``FileNotFoundError`` when two first callers race on a name that does not
+    exist yet (seen on Darwin).  So create with ``O_EXCL`` (the loser gets
+    ``FileExistsError``) and then open the existing file without ``O_CREAT``.
+    Both opens use ``O_NOFOLLOW`` so a symlink is refused (``ELOOP``, an
+    ``OSError``).  The retry loop covers only the window where the file
+    vanishes between the two opens; it is bounded and re-raises the last
+    ``FileNotFoundError``, so a missing directory still fails loud.
+    """
+    last: FileNotFoundError | None = None
+    for _ in range(_LOCK_OPEN_ATTEMPTS):
+        try:
+            return os.open(
+                "write.lock",
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=dfd,
+            )
+        except FileExistsError:
+            pass
+        try:
+            return os.open("write.lock", os.O_RDWR | os.O_NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError as exc:
+            last = exc
+    assert last is not None
+    raise last
+
+
 @contextlib.contextmanager
 def write_lock(folder: Path) -> Iterator[None]:
     """Exclusive OS lock on ``<folder>/.memforge/write.lock`` (writer rule 4).
@@ -175,25 +209,26 @@ def write_lock(folder: Path) -> Iterator[None]:
     # Race-safe open on POSIX: open .memforge as a directory fd with
     # O_NOFOLLOW, then open write.lock relative to it so a race that
     # replaces .memforge with a symlink after the pre-check is caught.
-    # Fall back to the old pathname open when O_NOFOLLOW or dir_fd is
-    # unsupported (Windows).
+    # Falls back to the pathname open when O_NOFOLLOW, O_DIRECTORY or
+    # dir_fd support is missing (Windows).
     has_o_directory = hasattr(os, "O_DIRECTORY")
     has_o_nofollow = hasattr(os, "O_NOFOLLOW")
     lock_file = None
     fd = None
     dfd = None
     try:
-        if has_o_nofollow and has_o_directory:
+        if (
+            has_o_nofollow
+            and has_o_directory
+            and os.open in os.supports_dir_fd
+        ):
             dfd = os.open(str(dot), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            fd = os.open(
-                "write.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-                0o644,
-                dir_fd=dfd,
-            )
+            fd = _open_lock_at(dfd)
         else:
-            # Windows: no O_NOFOLLOW or dir_fd; keep the existing pathname
-            # open after the pre-checks above.
+            # Windows: no O_NOFOLLOW, no O_DIRECTORY or no dir_fd support;
+            # keep the existing pathname open after the pre-checks above.
+            # The pathname O_CREAT open does not show the directory-descriptor
+            # first-use failure.
             open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(lock_path), open_flags)
         # Verify the opened file is a regular file (race-safe after O_NOFOLLOW).
