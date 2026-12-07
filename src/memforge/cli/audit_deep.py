@@ -14,7 +14,7 @@
 #        §"Rollup subfolders").
 #
 # Defaults: per-cwd memory + ~/.claude/global-memory/. Override via --path.
-# Excludes archive/ and .git/. Returns exit 1 with --strict on violations.
+# Excludes archive/, .archive/ and .git/. Returns exit 1 with --strict on violations.
 
 from __future__ import annotations
 
@@ -28,7 +28,15 @@ from pathlib import Path
 from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
-from memforge.discovery import access_error, read_text_no_follow, walk_md_files
+from memforge.bundle_view import memory_view
+from memforge.discovery import (
+    access_error,
+    folder_is_2_0,
+    is_generated_name,
+    read_text_no_follow,
+    walk_md_files,
+)
+from memforge.paths import ARCHIVE_DIRNAMES
 from memforge.frontmatter import parse as _mf_parse  # noqa: E402
 
 try:
@@ -124,12 +132,15 @@ def discover_files(folder: Path, unreadable: Optional[list[str]] = None) -> list
     reports clean has read every file.
     """
     out: list[FileRecord] = []
-    skip = {"archive", ".git", "__pycache__"}
+    skip = {*ARCHIVE_DIRNAMES, ".git", "__pycache__"}
+    skip_generated = folder_is_2_0(folder)
     for path in sorted(walk_md_files(folder, skip_dirs=skip)):
         parts = path.relative_to(folder).parts
         if any(p in skip for p in parts):
             continue
         if path.name == "MEMORY.md":
+            continue
+        if skip_generated and is_generated_name(path.name):
             continue
         try:
             text = read_text_no_follow(path, root=folder)
@@ -140,10 +151,18 @@ def discover_files(folder: Path, unreadable: Optional[list[str]] = None) -> list
         fm = parse_frontmatter(text)
         if not fm:
             continue
+        view = memory_view(fm)
+        if view.unreadable:
+            if unreadable is not None:
+                unreadable.append(
+                    f"{path.relative_to(folder).as_posix()}: conflicting access labels; file not audited"
+                )
+            continue
+        fm = view.fm
         rec = FileRecord(
             path=path,
             rel=path.relative_to(folder).as_posix(),
-            fm=fm,
+            fm=dict(fm),
             is_rollup_readme=(path.name == "README.md" and path.parent != folder),
         )
         out.append(rec)

@@ -54,8 +54,11 @@ from memforge.cli.index_gen import (
     fenced_literal,
     index_line_fields,
 )
+from memforge.bundle_view import memory_view
 from memforge.discovery import (
     access_error,
+    folder_is_2_0,
+    is_generated_name,
     read_bytes_no_follow,
     read_text_no_follow,
     write_text_inside,
@@ -115,14 +118,23 @@ def load_memory_folder(folder: Path) -> list[MemoryEntry]:
         raise err
     if not os.path.isdir(folder):
         return []
+    # Generated names are only reserved in a 2.0-form folder.
+    skip_generated = folder_is_2_0(folder)
     entries: list[MemoryEntry] = []
     for p in folder.glob("*.md"):
         if p.name == "MEMORY.md":
+            continue
+        if skip_generated and is_generated_name(p.name):
             continue
         try:
             fm, body = parse_frontmatter(p, folder)
             if not fm:
                 continue
+            view = memory_view(fm)
+            if view.unreadable:
+                print(f"warning: skipping {visible(p)}: conflicting access labels; it is left out of AGENTS.md", file=sys.stderr)
+                continue
+            fm = view.fm
             # The same one-line cleaning MEMORY.md applies: a line break in a
             # name or description must not start a line of its own in AGENTS.md.
             name, description, _, _ = index_line_fields(fm, p.stem, p.name)
