@@ -302,6 +302,13 @@ def _tier1_group_findings(
             ))
             continue
         winner_uid = sb[0]
+        if not isinstance(winner_uid, str):
+            out.append((
+                "BLOCKER",
+                f"{path.name}: superseded_by entry is not a uid string "
+                f"(got {type(winner_uid).__name__})",
+            ))
+            continue
         if winner_uid not in winners_by_uid:
             out.append((
                 "BLOCKER",
@@ -311,6 +318,8 @@ def _tier1_group_findings(
             continue
         # Symmetric: winner's replaces MUST list this UID.
         winner_replaces = winners_by_uid[winner_uid].get("replaces") or []
+        if not isinstance(winner_replaces, list):
+            winner_replaces = []
         my_uid = fm.get("uid")
         if my_uid not in winner_replaces:
             out.append((
@@ -335,11 +344,18 @@ def _tier1_group_findings(
             ))
         my_topic = fm.get("decision_topic")
         for ref_uid in replaces:
+            if not isinstance(ref_uid, str):
+                out.append((
+                    "BLOCKER",
+                    f"{path.name}: replaces entry is not a uid string "
+                    f"(got {type(ref_uid).__name__})",
+                ))
+                continue
             ref_fm = by_uid.get(ref_uid)
             if ref_fm is None and archived_by_uid:
                 # SPEC "Status": a superseded memory is archived, so a winner's
                 # `replaces` target is expected there. It is not dangling.
-                ref_fm = archived_by_uid.get(ref_uid) if isinstance(ref_uid, str) else None
+                ref_fm = archived_by_uid.get(ref_uid)
             if ref_fm is None:
                 out.append((
                     "BLOCKER",
@@ -410,6 +426,8 @@ def _tier1_alias_findings(groups: dict[str, list]) -> list[Finding]:
                 ))
                 continue
             other_aliases = other_anchor.get("topic_aliases") or []
+            if not isinstance(other_aliases, list):
+                other_aliases = []
             if topic in other_aliases:
                 mutual_edges[topic].add(other)
                 mutual_edges[other].add(topic)
@@ -1140,7 +1158,10 @@ def _memory_kinds(
         and not _in_archive(store, origin)
         and before is not None
         and before.get("decision_topic")
-        and before.get("status") not in EXIT_STATUSES
+        and not (
+            isinstance(before.get("status"), str)
+            and before["status"] in EXIT_STATUSES
+        )
     ):
         out.append((
             "BLOCKER", "group member deletion",
