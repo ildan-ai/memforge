@@ -42,7 +42,13 @@ from typing import Any, Iterable, NamedTuple, Optional
 import yaml
 
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
-from memforge.discovery import read_text_no_follow, walk_md_files
+from memforge.bundle_view import memory_view
+from memforge.discovery import (
+    folder_is_2_0,
+    is_generated_name,
+    read_text_no_follow,
+    walk_md_files,
+)
 from memforge.frontmatter import has_frontmatter, parse
 
 
@@ -72,8 +78,27 @@ Finding = tuple[str, str]  # (severity, message); severity ∈ {"BLOCKER", "MAJO
 _TEXT_KEYS = ("status", "uid", "decision_topic")
 
 
+def _skipped(path: Path, root: Path, generated_skipped: bool) -> bool:
+    """True for a file the audit leaves out. A 1.x folder keeps the whole-path
+    `archive` check unchanged. Both archive names are pruned below the audited
+    folder, so a 2.0 folder is pruned only below the audited folder and an
+    ancestor directory never hides the store. Generated index.md and log.md
+    are skipped in a 2.0 folder only."""
+    if path.name == "MEMORY.md":
+        return True
+    if not generated_skipped and "archive" in path.parts:
+        return True
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    if "archive" in parts or ".archive" in parts:
+        return True
+    return generated_skipped and is_generated_name(path.name)
+
+
 def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, Any]]]:
-    """Walk all .md files (excluding MEMORY.md and archive/) and parse frontmatter.
+    """Walk all .md files (excluding MEMORY.md and archive folders) and parse frontmatter.
 
     Returns:
       - groups: dict mapping decision_topic slug -> list of (path, fm, body) tuples
@@ -81,10 +106,9 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
     """
     groups: dict[str, list] = defaultdict(list)
     by_uid: dict[str, dict[str, Any]] = {}
+    generated_skipped = folder_is_2_0(target)
     for path in sorted(walk_md_files(target)):
-        if path.name == "MEMORY.md":
-            continue
-        if "archive" in path.parts:
+        if _skipped(path, target, generated_skipped):
             continue
         try:
             text = read_text_no_follow(path, root=target)
@@ -95,6 +119,7 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
         fm, body = parse(text)
         if not fm:
             continue
+        fm = dict(memory_view(fm).fm)
         # A file whose identity fields are not text takes no part in the
         # group checks, which use them as keys; tier 1 reports the file.
         if any(fm.get(k) is not None and not isinstance(fm[k], str) for k in _TEXT_KEYS):
@@ -154,8 +179,9 @@ def tier1_findings(
 
     # Status enumeration BLOCKER for memories WITHOUT decision_topic.
     # We need to walk every file (not just grouped ones).
+    generated_skipped = folder_is_2_0(target)
     for path in sorted(walk_md_files(target)):
-        if path.name == "MEMORY.md" or "archive" in path.parts:
+        if _skipped(path, target, generated_skipped):
             continue
         try:
             text = read_text_no_follow(path, root=target)
@@ -166,6 +192,7 @@ def tier1_findings(
         fm, _ = parse(text)
         if not fm:
             continue
+        fm = dict(memory_view(fm).fm)
         # One wrongly typed field must be a finding for that file, never an
         # exception that ends the pass for every other file.
         for key in _TEXT_KEYS:
