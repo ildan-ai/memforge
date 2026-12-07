@@ -43,9 +43,12 @@ from memforge._terminal import terminal_safe, visible
 from memforge.frontmatter import parse as _mf_parse, has_frontmatter as _mf_has_fm  # noqa: E402
 from memforge.paths import default_memory_paths  # noqa: E402
 from memforge.models import FolderIndex, Link, Memory  # noqa: E402
+from memforge.bundle_view import memory_view  # noqa: E402
 from memforge.discovery import (  # noqa: E402
     SymlinkWriteRefused,
     access_error,
+    folder_is_2_0,
+    is_generated_name,
     read_text_no_follow,
     walk_memory_files,
     write_text_inside,
@@ -86,7 +89,7 @@ def _build_alias_set(m):
     if stem:
         aliases.add(stem)
     # Frontmatter name (may contain spaces; wikilinks use it as-is)
-    name = m.frontmatter.get('name', '') if m.frontmatter else ''
+    name = memory_view(m.frontmatter).fm.get('name', '') if m.frontmatter else ''
     if name:
         aliases.add(name)
     # UID
@@ -153,22 +156,27 @@ def index_folder(root: Path) -> RewriterIndex:
     seen_uid: dict[str, Memory] = {}
     dup_groups: dict[str, list[Memory]] = {}
 
+    # A 2.0 folder's generated index.md and log.md are not memories.
+    skip_generated = folder_is_2_0(root)
     for fpath in walk_memory_files(root):
+        if skip_generated and is_generated_name(fpath.name):
+            continue
         try:
             text = read_text_no_follow(fpath, root=root)
         except (OSError, UnicodeDecodeError) as exc:
             idx.unreadable.append((fpath.relative_to(root), str(exc)))
             continue
         fm = parse_frontmatter(text)
+        view = memory_view(fm)
         # uid keys the lookups below; a list or mapping there is no uid at all.
-        uid = fm.get("uid")
+        uid = view.fm.get("uid")
         m = Memory(
             path=fpath,
             relpath=fpath.relative_to(root),
             root=root,
             uid=uid if isinstance(uid, str) else None,
-            name=fm.get("name"),
-            tier=fm.get("tier"),
+            name=view.fm.get("name"),
+            tier=view.fm.get("tier"),
             has_frontmatter=has_frontmatter(text),
             frontmatter=fm,
         )
