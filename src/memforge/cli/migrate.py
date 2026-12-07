@@ -3,6 +3,8 @@
 With `--dry-run`, print the read-only migration plan and change nothing. Without
 it, run the migration. A shared store (a repository with a remote, or a store
 with a signer list) migrates only by hand, with `--confirm-clients-upgraded`.
+With `--revert`, the command runs the revert operation, which converts the
+folder back to the 1.x format.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import sys
 from pathlib import Path
 
 from memforge._terminal import terminal_safe
+from memforge.bundle_revert import plan_revert, revert
 from memforge.migrate import auto_refusal, migrate, plan_migration
 
 
@@ -33,6 +36,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Show what the migration would do and change nothing.",
     )
     parser.add_argument(
+        "--revert",
+        action="store_true",
+        help=(
+            "Convert a 2.0 folder back to the 1.x format. With --dry-run, "
+            "show what it would do."
+        ),
+    )
+    parser.add_argument(
         "--confirm-clients-upgraded",
         action="store_true",
         help=(
@@ -46,6 +57,16 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.isdir(folder):
         print(f"memforge migrate: {folder} is not a folder.", file=sys.stderr)
         return 2
+
+    if args.revert and args.confirm_clients_upgraded:
+        print(
+            "memforge migrate: --confirm-clients-upgraded does not apply "
+            "to --revert.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.revert:
+        return _revert_dry_run(folder) if args.dry_run else _revert_run(folder)
 
     if args.dry_run:
         return _dry_run(folder, args)
@@ -120,4 +141,61 @@ def _run(folder: Path, args: argparse.Namespace) -> int:
         "run memforge migrate --dry-run for the plan",
         file=sys.stderr,
     )
+    return 1
+
+
+def _revert_dry_run(folder: Path) -> int:
+    plan = plan_revert(folder)
+    print(f"memforge migrate --revert plan for {folder}")
+    print(f"format: {plan.format}")
+    if plan.format == "unknown":
+        for r in plan.refusals:
+            print(f"memforge migrate: {r.code}: {r.detail}", file=sys.stderr)
+        return 1
+    if plan.format == "1.x":
+        print("nothing to revert: this folder is not in MemForge 2.0 form.")
+        return 0
+    print(f"memories to convert to 1.0 form: {plan.memories_to_convert}")
+    print(f"deprecated memories to move into archive/: {plan.deprecated_to_move}")
+    print(f"files in .archive/ to move back to archive/: {plan.archive_files}")
+    print(f"generated index.md files to remove: {plan.index_files}")
+    print(f"links that can be restored: {plan.mapping_links}")
+    if not plan.refusals:
+        print("revert: ready")
+        return 0
+    print("revert: blocked")
+    for r in plan.refusals:
+        if r.detail:
+            print(f"  {r.code}: {r.detail}")
+        else:
+            print(f"  {r.code}")
+    return 1
+
+
+def _revert_run(folder: Path) -> int:
+    outcome = revert(folder)
+    if outcome.ok:
+        print(f"reverted to the 1.x format (commit {outcome.commit[:12]})")
+        if outcome.detail:
+            print(outcome.detail)
+        print(
+            "migrate.auto is now false: the folder will not migrate again "
+            "on its own."
+        )
+        if outcome.kept_newer:
+            print("kept newer working-tree changes at:")
+            for p in outcome.kept_newer:
+                print(f"  {p}")
+        for w in outcome.warnings:
+            print(f"note: {w}", file=sys.stderr)
+        return 0
+    if outcome.code == "not_2_0":
+        print("nothing to revert: this folder is not in MemForge 2.0 form.")
+        return 0
+    detail = f": {outcome.detail}" if outcome.detail else ""
+    print(
+        f"memforge migrate --revert: not reverted ({outcome.code}){detail}",
+        file=sys.stderr,
+    )
+    print("run memforge migrate --revert --dry-run for the plan", file=sys.stderr)
     return 1
