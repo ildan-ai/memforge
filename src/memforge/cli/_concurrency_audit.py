@@ -36,12 +36,15 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, NamedTuple, Optional
 
 import yaml
 
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
+from memforge.bundle import read_memory
+from memforge.bundle_migrate import values_equal_by_meaning
 from memforge.bundle_view import memory_view
 from memforge.discovery import (
     folder_is_2_0,
@@ -674,6 +677,16 @@ def tier2_findings(
     anchors = _anchor_uids(groups)
     audited = {parts[0] for parts in records}
 
+    repeats: dict[str, str] = {}
+    if any(_commit_operation(parts[3])[0] == "migrate" for parts in records):
+        repeats, problem = _migrate_direction_repeats(repo, store)
+        if problem:
+            out.append((
+                "WARN",
+                f"Tier 2 migrate alternation check SKIPPED: {problem}; "
+                "the alternation window was NOT evaluated",
+            ))
+
     for sha, parent_text, commit_date, subject in records:
         parents = parent_text.split()
         paths = _changed_paths(repo, sha, parents)
@@ -693,6 +706,10 @@ def tier2_findings(
         if len(parents) > 1:
             findings = _not_made_by_merged_sides(repo, store, sha, parents, paths, anchors,
                                                  findings, audited)
+        if sha in repeats:
+            findings.append((
+                "BLOCKER", "migrate direction repeat", str(store), repeats[sha],
+            ))
         for severity, kind, path, message in findings:
             if waivable and _is_waived(sha, commit_date, kind, waivers):
                 waived.append(sha[:8])
@@ -808,14 +825,13 @@ def _changed_paths(repo: _Repo, sha: str, parents: list[str]) -> Optional[list[s
     return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p.strip()]
 
 
-def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
-    """Parsed frontmatter of `path` at `rev`, or None when it is absent there
-    (or `rev` is None: the parent of a root commit).
+def _raw_frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
+    """Raw parsed frontmatter of `path` at `rev`, or None when it is absent
+    there (or `rev` is None: the parent of a root commit).
 
-    A file whose frontmatter does not decode or parse yields {}: it carries no
-    authority fields, so a member that loses them reads as changed, not clean.
-    A 2.0-form file is read as its 1.0-named view, so authority is compared
-    by meaning in either form.
+    A file whose frontmatter does not decode yields {}. The raw form, in
+    either naming, is what the migrate value comparison reads:
+    `values_equal_by_meaning` takes either form itself.
     """
     if rev is None:
         return None
@@ -826,8 +842,24 @@ def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict
         text = proc.stdout.decode("utf-8")
     except UnicodeDecodeError:
         return {}
-    fm = parse(text)[0]
-    return dict(memory_view(fm).fm)
+    return parse(text)[0]
+
+
+def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
+    """Parsed frontmatter of `path` at `rev`, or None when it is absent there
+    (or `rev` is None: the parent of a root commit).
+
+    A file whose frontmatter does not decode or parse yields {}: it carries no
+    authority fields, so a member that loses them reads as changed, not clean.
+    A 2.0-form file is read as its 1.0-named view, so authority is compared
+    by meaning in either form.
+    """
+    raw = _raw_frontmatter_at(repo, rev, path)
+    if raw is None:
+        return None
+    if not raw:
+        return {}
+    return dict(memory_view(raw).fm)
 
 
 def _tree(repo: _Repo, rev: str) -> Optional[dict[str, tuple[bytes, str]]]:
@@ -1148,6 +1180,165 @@ def _migrate_config_ok(
     return before is not None and after is not None and _same_config(before, after)
 
 
+def _archive_folded(path: str) -> tuple[str, ...]:
+    """Path parts with every archive folder spelling read as `archive`, so a
+    move between `archive/` and `.archive/` pairs by the folded path."""
+    return tuple(
+        "archive" if part in ("archive", ".archive") else part
+        for part in PurePosixPath(path).parts
+    )
+
+
+def _is_memory(before: Any) -> bool:
+    """True for a 1.0-named memory view: a mapping holding `name` and `type`.
+    Generated files and notes do not carry both, so they are not memories."""
+    return isinstance(before, dict) and "name" in before and "type" in before
+
+
+def _migrate_values_equal(raw_before: Any, raw_after: Any) -> bool:
+    """True when two RAW frontmatter mappings hold MemForge values equal by
+    meaning and at identical types (`1` and `true` differ). Anything that
+    cannot be read or parsed counts as not equal, so a migrate commit that
+    leaves a memory unreadable is a change, not a silence."""
+    if not isinstance(raw_before, dict) or not isinstance(raw_after, dict):
+        return False
+    try:
+        if not values_equal_by_meaning(raw_before, raw_after):
+            return False
+        return _same_config(read_memory(raw_before).values, read_memory(raw_after).values)
+    except Exception:
+        return False
+
+
+def _migrate_findings(
+    repo: _Repo,
+    store: PurePosixPath,
+    parent: Optional[str],
+    sha: str,
+    paths: list[str],
+    sides: dict[str, list[Optional[dict[str, Any]]]],
+    origin: dict[str, str],
+) -> list[tuple[str, str, str, str]]:
+    """(severity, kind, path, message) for the migrate-prefix rules on one
+    commit (SPEC.md §"Commit prefixes"): a migrate commit may move memories
+    between archive spellings, but may not delete a memory and must keep
+    every memory's MemForge values equal, compared by meaning."""
+    # Work on copies: the fallback pairing below extends what the uid pairing
+    # in `_memory_sides` built, and the caller's `sides` must stay as it was.
+    local = {p: list(side) for p, side in sides.items()}
+    moved_from = dict(origin)
+    added = [
+        p for p, (before, after) in local.items()
+        if before is None and after is not None and p not in moved_from
+    ]
+    # A uid-less memory that vanished counts as moved when exactly one added
+    # path has the same file name at the same archive-folded path; otherwise
+    # it is a deletion. A paired path is compared against the old content.
+    taken: set[str] = set()
+    for p, (before, after) in local.items():
+        if after is not None or not _is_memory(before) or p in moved_from.values():
+            continue
+        folded = _archive_folded(p)
+        matches = [
+            q for q in added
+            if q not in taken
+            and PurePosixPath(q).name == PurePosixPath(p).name
+            and _archive_folded(q) == folded
+        ]
+        if len(matches) == 1:
+            q = matches[0]
+            taken.add(q)
+            moved_from[q] = p
+            local[q][0] = local[p][0]
+    out: list[tuple[str, str, str, str]] = []
+    for p in paths:
+        if p not in local:
+            continue
+        before, after = local[p]
+        if not _is_memory(before):
+            continue
+        if after is None:
+            if p not in moved_from.values():
+                out.append((
+                    "BLOCKER", "migrate memory deletion", p,
+                    "(a migrate commit may not delete a memory)",
+                ))
+            continue
+        old = moved_from.get(p, p)
+        raw_before = _raw_frontmatter_at(repo, parent, old)
+        raw_after = _raw_frontmatter_at(repo, sha, p)
+        # An after side of {} is an unparseable result: the memory's values
+        # cannot be shown equal, so it is a change.
+        if after == {} or not _migrate_values_equal(raw_before, raw_after):
+            out.append((
+                "BLOCKER", "migrate value change", p,
+                "(a migrate commit must keep every memory's values equal by meaning)",
+            ))
+    return out
+
+
+def _git_iso_date(text: str) -> datetime:
+    """`datetime.fromisoformat` the way Python 3.11+ does: git prints a `Z`
+    for a UTC offset (e.g. `2026-12-04T00:19:32Z`), which 3.10 rejects."""
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def _migrate_direction_repeats(repo: _Repo, store: PurePosixPath) -> tuple[dict[str, str], Optional[str]]:
+    """(repeats, problem) over the WHOLE history of the store: `repeats` maps
+    a migrate commit's sha to its message when it repeats the direction of
+    the previous migrate commit inside the alternation window (thirty days
+    since the previous migrate commit, ninety at most since the first of the
+    window; the window restarts at each commit that falls outside it),
+    per SPEC.md §"Commit prefixes". `problem` is set only when git cannot be
+    read, in which case the window was not evaluated."""
+    args = [
+        "log", "-z", "--reverse", "--topo-order", "--full-history",
+        "--grep=^memforge: migrate", "--pretty=format:%H%x00%cI%x00%s",
+    ]
+    if str(store) != ".":
+        args += ["--", str(store)]
+    proc = repo.run(*args)
+    if proc.returncode != 0:
+        return {}, "`git log` over the store failed"
+    fields = proc.stdout.decode("utf-8", "replace").split("\0") if proc.stdout else []
+    if len(fields) % 3:
+        return {}, "`git log` printed a record that is not three fields"
+    migrate: list[tuple[datetime, str, str]] = []
+    for i in range(0, len(fields), 3):
+        sha, commit_date, subject = fields[i:i + 3]
+        op, arg = _commit_operation(subject)
+        if op != "migrate":
+            continue
+        try:
+            date = _git_iso_date(commit_date)
+        except ValueError:
+            return {}, f"commit {sha[:8]} printed a date that does not parse"
+        migrate.append((date, sha, arg))
+    migrate.sort(key=lambda item: item[0])
+    repeats: dict[str, str] = {}
+    first: Optional[datetime] = None
+    prev: Optional[tuple[datetime, str]] = None
+    for date, sha, arg in migrate:
+        inside = (
+            prev is not None
+            and date - prev[0] <= timedelta(days=30)
+            and first is not None
+            and date - first <= timedelta(days=90)
+        )
+        if inside:
+            if arg == prev[1]:
+                repeats[sha] = (
+                    f"(a second `migrate {arg}` inside the alternation window; "
+                    "migrate commits must alternate direction)"
+                )
+        else:
+            first = date
+        prev = (date, arg)
+    return repeats, None
+
+
 def _commit_findings(
     repo: _Repo,
     store: PurePosixPath,
@@ -1171,6 +1362,8 @@ def _commit_findings(
     waiver = str(store / _WAIVER_FILE)
     scope = f"(not a `{arg}` group member or its snooze file)"
     out: list[tuple[str, str, str, str]] = []
+    if op == "migrate":
+        out.extend(_migrate_findings(repo, store, parent, sha, paths, sides, origin))
     for p in paths:
         key = p.casefold()
         own_snooze = key in own_snoozes
