@@ -23,6 +23,12 @@
 # fence) is left out of MEMORY.md and named on stderr, and every mode then
 # exits 1.
 #
+# A 2.0 folder (see memforge.discovery.folder_is_2_0) is read through
+# memforge.bundle_view.memory_view; its generated index.md and log.md files are
+# not memories. A memory whose access labels conflict is left out of MEMORY.md
+# with a stderr warning (the exit code is unchanged) and appears in the
+# competing-claims block by uid with restricted: true.
+#
 # Defaults: memforge.paths.default_memory_paths() (per-cwd memory folder +
 # global memory folder). Override with --path (repeatable).
 
@@ -42,10 +48,14 @@ from typing import Any, Optional
 from memforge.discovery import (  # noqa: E402
     SymlinkWriteRefused,
     access_error,
+    folder_is_2_0,
+    is_generated_name,
     read_bytes_no_follow,
     read_text_no_follow,
     write_text_inside,
 )
+from memforge.bundle_view import memory_view  # noqa: E402
+from memforge.paths import ARCHIVE_DIRNAMES  # noqa: E402
 from memforge.frontmatter import has_frontmatter, load_bounded, parse as _mf_parse  # noqa: E402
 from memforge import recall as _recall  # noqa: E402  (v0.6.0 recall index)
 from memforge.recall import FRONTMATTER_READ_BYTES  # noqa: E402
@@ -158,6 +168,10 @@ def _access_labels(fm: dict) -> list[str]:
     return [str(access_raw).strip().lower()] if str(access_raw).strip() else []
 
 
+# Subtrees no reader treats as live memory: both archive names, git and the config folder.
+_RESERVED_DIRS = (*ARCHIVE_DIRNAMES, ".git", ".memforge")
+
+
 def load_memory_file(path: Path, folder_root: Path) -> Optional[MemoryFile]:
     try:
         text = read_text_no_follow(path, root=folder_root)
@@ -166,15 +180,20 @@ def load_memory_file(path: Path, folder_root: Path) -> Optional[MemoryFile]:
     fm = parse_frontmatter(text)
     if not fm:
         return None
-    tier = fm.get("tier", "index")
-    status = fm.get("status", "active")
-    pinned = bool(fm.get("pinned", False))
-    last_reviewed = fm.get("last_reviewed") or fm.get("updated")
-    access_labels = _access_labels(fm)
+    view = memory_view(fm)
+    vfm = view.fm
+    # The warning is written once per file by _collect_decision_groups, which walks every file.
+    if view.unreadable:
+        return None
+    tier = vfm.get("tier", "index")
+    status = vfm.get("status", "active")
+    pinned = bool(vfm.get("pinned", False))
+    last_reviewed = vfm.get("last_reviewed") or vfm.get("updated")
+    access_labels = _access_labels(vfm)
     rel = path.relative_to(folder_root).as_posix()
     refusal = None
     try:
-        name, description, topic, rel = index_line_fields(fm, path.stem, rel)
+        name, description, topic, rel = index_line_fields(vfm, path.stem, rel)
     except ValueError as exc:
         name, description, topic, refusal = path.stem, "", None, str(exc)
     return MemoryFile(
@@ -188,7 +207,7 @@ def load_memory_file(path: Path, folder_root: Path) -> Optional[MemoryFile]:
         topic=topic,
         last_reviewed=last_reviewed,
         access_labels=access_labels,
-        raw_frontmatter=fm,
+        raw_frontmatter=vfm,
         refusal=refusal,
     )
 
@@ -207,11 +226,14 @@ def _left_out(path: Path, folder_root: Path, refusal: str) -> MemoryFile:
 
 def discover_index_files(folder_root: Path) -> list[MemoryFile]:
     """Returns all tier:index MemoryFiles in the folder. Top-level .md files
-    + <topic>/README.md rollup parents. Excludes archive/, MEMORY.md itself,
+    + <topic>/README.md rollup parents. Excludes archive/ and .archive/, MEMORY.md itself,
     and files without frontmatter."""
+    skip_generated = folder_is_2_0(folder_root)
     out: list[MemoryFile] = []
     for p in sorted(folder_root.glob("*.md")):
         if p.name == "MEMORY.md":
+            continue
+        if skip_generated and is_generated_name(p.name):
             continue
         if os.path.islink(p):
             continue  # never ingest a symlinked file
@@ -219,7 +241,7 @@ def discover_index_files(folder_root: Path) -> list[MemoryFile]:
         if mf and mf.is_index:
             out.append(mf)
     for sub in sorted(folder_root.iterdir()):
-        if sub.name in ("archive", ".git", ".memforge"):
+        if sub.name in _RESERVED_DIRS:
             continue
         if not os.path.isdir(sub):
             # In a folder that can be listed but not searched, a subfolder
@@ -267,15 +289,16 @@ def parentless_subfolders(folder_root: Path) -> list[tuple[str, int]]:
     The fix for a warning is to author the missing README.md, not to widen
     the index.
     """
+    skip_generated = folder_is_2_0(folder_root)
     out: list[tuple[str, int]] = []
     for sub in sorted(folder_root.iterdir()):
         if not os.path.isdir(sub) or os.path.islink(sub):
             continue
-        if sub.name in ("archive", ".git", ".memforge"):
+        if sub.name in _RESERVED_DIRS:
             continue
         if os.path.exists(sub / "README.md"):
             continue
-        n = len([p for p in sub.glob("*.md") if p.name != "README.md"])
+        n = len([p for p in sub.glob("*.md") if p.name != "README.md" and not (skip_generated and is_generated_name(p.name))])
         if n:
             out.append((sub.name, n))
     return out
@@ -824,18 +847,22 @@ def _walk_decision_candidates(folder_root: Path):
     Python 3.10-3.12 (the non-following behavior only landed in 3.13), so an
     out-of-root file under a symlinked dir could be ingested and have its BODY
     content serialized into the committed MEMORY.md competing-claims block
-    (closes idxgen-01). Reserved subtrees (archive/, .memforge/, .git/) are
+    (closes idxgen-01). Reserved subtrees (archive/, .archive/, .memforge/,
+    .git/) are
     pruned in place, and the global sort restores the deterministic order the
     old rglob walk produced.
     """
     folder_root = Path(folder_root)
+    skip_generated = folder_is_2_0(folder_root)
     collected: list[Path] = []
     for root, dirs, files in os.walk(folder_root, followlinks=False):
         # Prune reserved subtrees in place (top-down walk).
-        dirs[:] = [d for d in dirs if d not in ("archive", ".memforge", ".git")]
+        dirs[:] = [d for d in dirs if d not in _RESERVED_DIRS]
         root_path = Path(root)
         for fn in files:
             if not fn.endswith(".md") or fn == "MEMORY.md":
+                continue
+            if skip_generated and is_generated_name(fn):
                 continue
             p = root_path / fn
             if os.path.islink(p):
@@ -870,7 +897,14 @@ def _collect_decision_groups(
         fm, body = _mf_parse(text)
         if not fm:
             continue
-        topic = fm.get("decision_topic")
+        view = memory_view(fm)
+        vfm = view.fm
+        if view.unreadable:
+            shown = _LINE_CONTROL_CHARS.sub(" ", str(path))
+            sys.stderr.write(
+                f"warning: {shown}: access labels conflict; it is left out of MEMORY.md\n"
+            )
+        topic = vfm.get("decision_topic")
         if not topic or not isinstance(topic, str):
             continue
         # Skip groups whose topic is not a valid slug rather than letting a
@@ -878,23 +912,25 @@ def _collect_decision_groups(
         # concurrency audit surfaces these as BLOCKERs separately.
         if not _is_valid_slug(topic):
             continue
-        status = fm.get("status")
+        status = vfm.get("status")
         if not isinstance(status, str) or status not in _CLAIM_LIVE_STATUSES:
             continue
-        uid = _member_text(fm, "uid", path)
-        if _viewer_may_read(_access_labels(fm), viewer_tier, viewer_teams):
+        uid = _member_text(vfm, "uid", path)
+        if not view.unreadable and _viewer_may_read(_access_labels(vfm), viewer_tier, viewer_teams):
             member = {
                 "uid": uid,
-                "owner": fm.get("owner", ""),
+                "owner": vfm.get("owner", ""),
                 "status": status,
-                "updated": _member_text(fm, "updated", path),
+                "updated": _member_text(vfm, "updated", path),
                 "first_line": _truncate_first_line(body),
                 "file_path": path.relative_to(folder_root).as_posix(),
             }
         else:
             # Nothing else is kept, so nothing else can reach the output: not
             # the body line, the path or the owner, and not `updated`, which
-            # would otherwise place the member in the sort order.
+            # would otherwise place the member in the sort order. A memory
+            # whose access labels conflict is listed the same way: its uid and
+            # `restricted: true`.
             member = {"uid": uid, "restricted": True}
         groups.setdefault(topic, []).append(member)
     return groups
