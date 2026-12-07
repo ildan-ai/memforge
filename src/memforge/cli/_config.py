@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from memforge.discovery import access_error
+from memforge.discovery import access_error, folder_is_2_0
 
 try:
     import yaml  # type: ignore
@@ -81,12 +81,18 @@ DEFAULTS: dict[str, Any] = {
         "enforce_sensitivity_export_gate": True,
     },
     "recall": {
+        # Default ceiling for the recall CLI on a 2.0 folder (a 1.x folder has none).
+        "sensitivity_max": "internal",
         # Advisory always-set budget (v0.6.1). The always-set is the per-query
         # recall cost paid on every query, so the spec asks operators to keep it
         # small and bounded (§"Recall operation"). These are WARN thresholds,
         # never BLOCKERs: an existing repo over budget must not fail on upgrade.
         "max_always_count": 8,
         "max_always_description_chars": 600,
+    },
+    "index": {
+        # Default ceiling for MEMORY.md pointers on a 2.0 folder (a 1.x folder has none).
+        "sensitivity_max": "internal",
     },
     "dlp": {
         "enforce_sensitivity_cross_check": True,
@@ -194,6 +200,32 @@ def load_config(start: Optional[Path] = None) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _merge_defaults({})
     return _merge_defaults(raw)
+
+
+def default_sensitivity_ceiling(folder: Path, section: str) -> Optional[str]:
+    """The default sensitivity ceiling for ``folder``, or None when it has none.
+
+    A 2.0 folder defaults to ``internal``, configurable as
+    ``<section>.sensitivity_max`` (``section`` is ``index`` or ``recall``). A 1.x
+    folder has no default ceiling, so its output does not change. A configured
+    value that is not a tier name is not trusted: it warns on stderr and the
+    ceiling falls back to ``internal``.
+    """
+    if not folder_is_2_0(folder):
+        return None
+    cfg = load_config(Path(folder))
+    sub = cfg.get(section)
+    value = sub.get("sensitivity_max") if isinstance(sub, dict) else None
+    if isinstance(value, str) and value in TIER_ORDER:
+        return value
+    if value is not None:
+        import sys as _sys
+
+        _sys.stderr.write(
+            f"warning: {section}.sensitivity_max must be one of "
+            f"{', '.join(TIER_ORDER)}; using internal\n"
+        )
+    return "internal"
 
 
 def parse_frontmatter_sensitivity(text: str) -> tuple[bool, str]:

@@ -29,6 +29,7 @@ from typing import Optional
 
 from memforge import recall as _recall
 from memforge._terminal import terminal_safe, visible
+from memforge.cli._config import default_sensitivity_ceiling
 from memforge.discovery import SymlinkWriteRefused
 
 
@@ -72,6 +73,38 @@ def _emit_json(hits) -> str:
     return _JSON_UNSAFE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+def _under_default_ceiling(payloads: list[dict], folders: list[Path]) -> list[dict]:
+    """Apply the per-folder default ceiling to payloads when no flag was given.
+
+    A 2.0 folder defaults to ``internal`` (config key ``recall.sensitivity_max``);
+    a 1.x folder has no default ceiling and its payload is returned as it is.
+    ``folders`` is parallel to ``payloads``: the folder each payload was read from,
+    never the folder name a cached index file claims. A payload whose ceiling cannot be worked out is dropped: a security default
+    fails closed, so nothing from that folder is injected.
+    """
+    out: list[dict] = []
+    for payload, folder in zip(payloads, folders):
+        try:
+            ceiling = default_sensitivity_ceiling(folder, "recall")
+        except Exception as exc:
+            sys.stderr.write(
+                f"warning: recall ceiling unavailable for {visible(folder)}: "
+                f"{visible(exc)}; folder skipped\n"
+            )
+            continue
+        if ceiling is None:
+            out.append(payload)
+            continue
+        entries = payload.get("entries", {})
+        kept = {
+            uid: e
+            for uid, e in entries.items()
+            if not isinstance(e, dict) or _recall._sensitivity_ok(str(e.get("sensitivity", "internal")), ceiling)
+        }
+        out.append({**payload, "entries": kept})
+    return out
+
+
 @terminal_safe
 def main(argv: Optional[list[str]] = None) -> int:
     try:
@@ -96,12 +129,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         p.add_argument("--sensitivity-max",
                        choices=("public", "internal", "restricted", "privileged"),
                        default=None,
-                       help="Exclude memories above this sensitivity tier. WARNING: "
-                            "when UNSET there is NO sensitivity ceiling, so a memory "
-                            "labeled restricted or privileged is eligible for injection. "
-                            "Descriptions are spec'd public-class, but in a not-yet-"
-                            "compliant store pass an explicit ceiling (e.g. internal) "
-                            "on the per-prompt recall path to be safe.")
+                       help="Exclude memories above this sensitivity tier. When unset, "
+                            "a 2.0 folder applies its default ceiling (internal, or "
+                            "recall.sensitivity_max in its config) and a 1.x folder has "
+                            "NO ceiling, so a memory labeled restricted or privileged in "
+                            "a 1.x folder is eligible for injection. Pass an explicit "
+                            "ceiling (e.g. internal) on the per-prompt recall path to "
+                            "be safe.")
         p.add_argument("--viewer-team", action="append", default=[],
                        help="Viewer team membership (repeatable, e.g. team:security).")
         p.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -122,6 +156,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         # The index file is a local cache: it is served only when it matches the
         # files now in the folder, and rebuilt otherwise (see current_index).
         payloads = []
+        payload_folders = []
         for f in folders:
             payload = None
             try:
@@ -143,12 +178,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                 payload = None  # never fall back to an index that was not checked
             if payload is not None:
                 payloads.append(payload)
+                payload_folders.append(f)
 
         # Build-only refresh (rebuild with no query): done.
         if not query:
             return 0
         if not payloads:
             return 0
+
+        if args.sensitivity_max is None:
+            payloads = _under_default_ceiling(payloads, payload_folders)
+            if not payloads:
+                return 0
 
         teams = {t.lower() for t in args.viewer_team} or None
         hits = _recall.recall(
