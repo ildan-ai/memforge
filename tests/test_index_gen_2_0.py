@@ -36,6 +36,9 @@ GOLDEN_1X = (
     "- [Topic](topic/README.md): Topic rollup.\n"
 )
 
+DELTA_LINE = "- [Delta](restricted_d.md): Delta restricted.\n"
+GOLDEN_2_0 = GOLDEN_1X.replace(DELTA_LINE, "")
+
 
 def test_1x_output_is_unchanged(tmp_path: Path, capsys):
     """Pins: the 1.x rendering contract (golden output byte-for-byte)."""
@@ -47,14 +50,14 @@ def test_1x_output_is_unchanged(tmp_path: Path, capsys):
 
 
 def test_2_0_output_equals_1x_output(tmp_path: Path, capsys):
-    """Pins: a 2.0 folder renders the same index (names were file stems, pinned was lost, detail and index.md were listed)."""
+    """Pins: a 2.0 folder renders the same index as its 1.x form except for the memory above the default ceiling (names were file stems, pinned was lost, detail and index.md were listed)."""
     pair = make_pair(tmp_path)
     rc_one, out_one, _ = _print(pair.one, capsys)
     rc_two, out_two, _ = _print(pair.two, capsys)
     assert rc_one == 0
     assert rc_two == 0
-    assert out_two == out_one
-    assert out_two == GOLDEN_1X
+    assert out_two == out_one.replace(DELTA_LINE, "")
+    assert out_two == GOLDEN_2_0
 
 
 def test_2_0_generated_files_are_not_listed(tmp_path: Path, capsys):
@@ -245,7 +248,7 @@ def test_nested_access_conflict_is_warned_and_restricted(tmp_path: Path, capsys)
 
 
 def test_mixed_form_folder_matches_1x_output(tmp_path: Path, capsys):
-    """Pins: a 1.0-form file inside a 2.0 folder reads the same as in a 1.x folder."""
+    """Pins: a 1.0-form file inside a 2.0 folder reads the same as in a 1.x folder (the memory above the default ceiling is left out of the 2.0 folder)."""
     mixed = make_mixed(tmp_path)
     (tmp_path / "p").mkdir()
     pair = make_pair(tmp_path / "p")
@@ -253,7 +256,7 @@ def test_mixed_form_folder_matches_1x_output(tmp_path: Path, capsys):
     rc_one, out_one, _ = _print(pair.one, capsys)
     assert rc_mixed == 0
     assert rc_one == 0
-    assert out_mixed == out_one
+    assert out_mixed == out_one.replace(DELTA_LINE, "")
 
 
 def test_broken_config_warns_and_reads_as_1x(tmp_path: Path, capsys):
@@ -282,7 +285,7 @@ def test_write_then_check_is_clean_on_2_0(tmp_path: Path, capsys):
     capsys.readouterr()
     rc = index_gen.process(pair.two, "write")
     assert rc == 0
-    assert (pair.two / "MEMORY.md").read_text(encoding="utf-8") == GOLDEN_1X
+    assert (pair.two / "MEMORY.md").read_text(encoding="utf-8") == GOLDEN_2_0
     capsys.readouterr()
     assert index_gen.process(pair.two, "check") == 0
     assert (pair.two / "index.md").read_bytes() == before

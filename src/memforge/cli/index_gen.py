@@ -29,6 +29,10 @@
 # with a stderr warning (the exit code is unchanged) and appears in the
 # competing-claims block by uid with restricted: true.
 #
+# A 2.0 folder also applies the index sensitivity ceiling (default internal,
+# config key index.sensitivity_max): a memory above it is left out of MEMORY.md
+# and appears in the competing-claims block by uid with restricted: true.
+#
 # Defaults: memforge.paths.default_memory_paths() (per-cwd memory folder +
 # global memory folder). Override with --path (repeatable).
 
@@ -56,6 +60,7 @@ from memforge.discovery import (  # noqa: E402
 )
 from memforge.bundle_view import memory_view  # noqa: E402
 from memforge.paths import ARCHIVE_DIRNAMES  # noqa: E402
+from memforge.cli._config import TIER_ORDER, default_sensitivity_ceiling, tier_rank  # noqa: E402
 from memforge.frontmatter import has_frontmatter, load_bounded, parse as _mf_parse  # noqa: E402
 from memforge import recall as _recall  # noqa: E402  (v0.6.0 recall index)
 from memforge.recall import FRONTMATTER_READ_BYTES  # noqa: E402
@@ -338,6 +343,22 @@ def _warn_parentless(folder_root: Path) -> None:
         "compression contract. `memory-audit` fails on this condition.",
         file=sys.stderr,
     )
+
+
+def _ceiling_ok(sensitivity: Any, ceiling: Optional[str]) -> bool:
+    """True iff a memory labelled ``sensitivity`` may be listed under ``ceiling``.
+
+    A missing label is ``internal``. A label that is not a tier name fails
+    closed (it is not listed), as in recall. No ceiling lists everything.
+    The ceiling is separate from the access labels: a memory carrying an access
+    label is still listed unless a viewer filter hides it.
+    """
+    if ceiling is None:
+        return True
+    label = "internal" if sensitivity is None else sensitivity
+    if not isinstance(label, str) or label not in TIER_ORDER:
+        return False
+    return tier_rank(label) <= tier_rank(ceiling)
 
 
 def apply_rbac_filter(
@@ -875,12 +896,14 @@ def _collect_decision_groups(
     folder_root: Path,
     viewer_tier: Optional[str] = None,
     viewer_teams: Optional[list[str]] = None,
+    ceiling: Optional[str] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Walk all .md files under folder_root (excluding MEMORY.md and archive/),
     parse frontmatter, group memories by decision_topic. Returns
     {topic: [{uid, owner, status, updated, first_line, file_path}, ...]}.
     Only live members (status in {active, proposed, gated}) are included.
     A member the viewer may not read is {uid, restricted: True} and no more.
+    A member above the sensitivity ceiling is {uid, restricted: True} too.
     """
     viewer_teams = viewer_teams or []
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -916,7 +939,11 @@ def _collect_decision_groups(
         if not isinstance(status, str) or status not in _CLAIM_LIVE_STATUSES:
             continue
         uid = _member_text(vfm, "uid", path)
-        if not view.unreadable and _viewer_may_read(_access_labels(vfm), viewer_tier, viewer_teams):
+        if (
+            not view.unreadable
+            and _ceiling_ok(vfm.get("sensitivity"), ceiling)
+            and _viewer_may_read(_access_labels(vfm), viewer_tier, viewer_teams)
+        ):
             member = {
                 "uid": uid,
                 "owner": vfm.get("owner", ""),
@@ -930,7 +957,8 @@ def _collect_decision_groups(
             # the body line, the path or the owner, and not `updated`, which
             # would otherwise place the member in the sort order. A memory
             # whose access labels conflict is listed the same way: its uid and
-            # `restricted: true`.
+            # `restricted: true`. A memory above the sensitivity ceiling is
+            # listed the same way.
             member = {"uid": uid, "restricted": True}
         groups.setdefault(topic, []).append(member)
     return groups
@@ -955,16 +983,18 @@ def render_competing_claims_block(
     folder_root: Path,
     viewer_tier: Optional[str] = None,
     viewer_teams: Optional[list[str]] = None,
+    ceiling: Optional[str] = None,
 ) -> str:
     """Emit the canonical competing-claim YAML fenced block, or empty string
     if no group qualifies. Byte-stable for CI byte-match.
 
     Under a viewer filter every live member is still listed, so the conflict
     and its size stay visible; a member the viewer may not read is reduced to
-    its `uid` and `restricted: true`. See SPEC "Reader-side competing-claim
+    its `uid` and `restricted: true`. A member above the sensitivity ceiling
+    is reduced the same way. See SPEC "Reader-side competing-claim
     contract".
     """
-    groups = _collect_decision_groups(folder_root, viewer_tier, viewer_teams or [])
+    groups = _collect_decision_groups(folder_root, viewer_tier, viewer_teams or [], ceiling)
     block_topics: list[tuple[str, list[dict[str, Any]], Optional[dict[str, Any]]]] = []
     for topic in sorted(groups):
         members = groups[topic]
@@ -1019,11 +1049,13 @@ def render(
     files: list[MemoryFile],
     viewer_tier: Optional[str] = None,
     viewer_teams: Optional[list[str]] = None,
+    ceiling: Optional[str] = None,
 ) -> str:
     """Render MEMORY.md. `files` is already filtered for the viewer; the viewer
     is passed as well so the competing-claims block, which is built from its
     own walk, redacts the members that filter would hide. A file carrying a
-    refusal is left out."""
+    refusal is left out. `ceiling` is the default sensitivity ceiling for the
+    claims walk (None on a 1.x folder)."""
     files = [f for f in files if f.refusal is None]
     cfg = load_preamble(folder_root)
     pinned = [f for f in files if f.pinned]
@@ -1062,7 +1094,7 @@ def render(
         lines.append("")
     # v0.4.0+: emit competing-claim block when any decision_topic group has
     # 2+ live members. Empty otherwise.
-    claim_block = render_competing_claims_block(folder_root, viewer_tier, viewer_teams)
+    claim_block = render_competing_claims_block(folder_root, viewer_tier, viewer_teams, ceiling)
     if claim_block:
         lines.append("## Competing claims")
         lines.append("")
@@ -1149,9 +1181,13 @@ def process(
             sys.stderr.write(f"error: {shown}: {visible(mf.refusal)}; it is left out of MEMORY.md\n")
             rc = 1
     files = [mf for mf in files if mf.refusal is None]
+    # A 2.0 folder lists only memories at or below the index ceiling (SPEC
+    # "Index ceiling"); a 1.x folder has none, so its output does not change.
+    ceiling = default_sensitivity_ceiling(folder, "index")
+    files = [mf for mf in files if _ceiling_ok(mf.raw_frontmatter.get("sensitivity"), ceiling)]
     if viewer_tier is not None or viewer_teams:
         files = apply_rbac_filter(files, viewer_tier, viewer_teams or [])
-    output = render(folder, files, viewer_tier, viewer_teams)
+    output = render(folder, files, viewer_tier, viewer_teams, ceiling)
     target = folder / "MEMORY.md"
     if mode == "print":
         sys.stdout.write(output)
