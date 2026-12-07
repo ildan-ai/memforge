@@ -189,12 +189,7 @@ def test_reserved_name_log(tmp_path: Path) -> None:
 
 
 def _filesystem_case_sensitive(dir: Path) -> bool:
-    """Detect whether the filesystem containing *dir* is case-sensitive.
-
-    Write ``probe.md`` and return ``True`` when ``PROBE.md`` can also
-    be written (case-sensitive), ``False`` when
-    ``not (dir / "PROBE.md").exists()`` after writing just ``probe.md``.
-    """
+    """Return True when the file system holding *dir* is case-sensitive: write probe.md and report whether PROBE.md is absent."""
     probe = dir / "probe.md"
     probe.write_text("")
     return not (dir / "PROBE.md").exists()
@@ -216,8 +211,10 @@ def test_case_collision(tmp_path: Path) -> None:
     assert "case_collision" in codes
 
 
-def test_case_collision_different_folders_not_collision(tmp_path: Path) -> None:
-    """Foo.md in A/ and foo.md in a/ is not a collision (different dirs)."""
+def test_case_collision_differing_folder_case_is_collision(tmp_path: Path) -> None:
+    """Foo.md in A/ and foo.md in a/ collide: invariant 29 compares whole paths under NFC then casefold."""
+    if not _filesystem_case_sensitive(tmp_path):
+        pytest.skip("file system is case-insensitive: A/Foo.md and a/foo.md are one file")
     _write(tmp_path, "index.md",
            "---\n"
            'okf_version: "0.3"\n'
@@ -225,7 +222,20 @@ def test_case_collision_different_folders_not_collision(tmp_path: Path) -> None:
            "# Index\n")
     _write(tmp_path, "A/Foo.md", "# Content\n")
     _write(tmp_path, "a/foo.md", "# Content\n")
-    # A/ and a/ are different paths even under casefold, so no collision.
+    findings = audit_2_0(tmp_path)
+    collisions = [f for f in findings if f.code == "case_collision"]
+    assert collisions
+
+
+def test_same_name_in_different_folders_not_collision(tmp_path: Path) -> None:
+    """foo.md in A/ and foo.md in B/ are different paths: no collision."""
+    _write(tmp_path, "index.md",
+           "---\n"
+           'okf_version: "0.3"\n'
+           "---\n"
+           "# Index\n")
+    _write(tmp_path, "A/foo.md", "# Content\n")
+    _write(tmp_path, "B/foo.md", "# Content\n")
     findings = audit_2_0(tmp_path)
     codes = [f.code for f in findings]
     assert "case_collision" not in codes
