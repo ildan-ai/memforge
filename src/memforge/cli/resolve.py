@@ -30,22 +30,29 @@ import os
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
+from memforge.bundle_view import memory_view
+from memforge.bundle_migrate import FolderFormatError
+from memforge.bundle_write import holding, recompute_group, writer_fm
 from memforge.discovery import (
     _OPEN_BY_FOLDER,
     LinkReadRefused,
     SymlinkWriteRefused,
     _open_folder,
     access_error,
+    folder_form,
+    is_generated_name,
     read_text_no_follow,
     walk_md_files,
     write_text_inside,
 )
+from memforge.paths import ARCHIVE_DIRNAMES
 from memforge.frontmatter import parse, render
 from memforge.cli._concurrency_audit import (
     _is_valid_slug,
@@ -77,13 +84,21 @@ def _walk_memory(root: Path) -> list[tuple[Path, dict[str, Any], str]]:
 
     A link or a file that is not regular is not part of the store and is
     passed over. A file or folder that cannot be read may hold a live member
-    of the topic, so it ends the run before anything changes.
+    of the topic, so it ends the run before anything changes. In a 2.0 folder
+    generated index and log files and both archive folders are left out, and
+    each member is returned as its 1.0-named mapping; a memory with
+    conflicting access labels ends the run.
     """
+    two = folder_form(root) == "2.0"
     out = []
     for path in sorted(walk_md_files(root)):
         if path.name == "MEMORY.md":
             continue
+        if two and is_generated_name(path.name):
+            continue
         if "archive" in path.parts:
+            continue
+        if two and any(part in ARCHIVE_DIRNAMES for part in path.relative_to(root).parts[:-1]):
             continue
         try:
             text = read_text_no_follow(path, root=root)
@@ -95,6 +110,12 @@ def _walk_memory(root: Path) -> list[tuple[Path, dict[str, Any], str]]:
         fm, body = parse(text)
         if not fm:
             continue
+        if two:
+            view = memory_view(fm)
+            if view.unreadable:
+                print(f"error: {visible(path)} carries conflicting access labels, so its topic cannot be trusted; nothing changed.", file=sys.stderr)
+                sys.exit(2)
+            fm = dict(writer_fm(fm))
         out.append((path, fm, body))
     return out
 
@@ -213,6 +234,7 @@ def _apply_mutations(
     the concurrency-audit symmetry check would flag).
     """
     prior_superseded = prior_superseded or []
+    two = folder_form(root) == "2.0"
     winner_path, winner_fm, winner_body = members[winner_idx]
     losers = [m for i, m in enumerate(members) if i != winner_idx]
     winner_uid = winner_fm.get("uid")
@@ -265,7 +287,15 @@ def _apply_mutations(
     new_winner_fm["ever_multi_member"] = True
     if new_winner_fm.get("status") != "active":
         new_winner_fm["status"] = "active"
-    new_winner_text = render(new_winner_fm, winner_body, original=_read(root, winner_path))
+
+    # In a 2.0 folder the canonical text for every touched member is produced
+    # under the write lock by recompute_group; nothing is rendered here. In a
+    # 1.x folder the text is rendered here, as before.
+    pending: dict[Path, tuple[dict[str, Any], str]] = {}
+    if two:
+        pending[winner_path] = (new_winner_fm, winner_body)
+    else:
+        new_winner_text = render(new_winner_fm, winner_body, original=_read(root, winner_path))
 
     writes: list[tuple[Path, str]] = []
     # Current losers: status -> superseded, superseded_by -> [winner_uid].
@@ -274,7 +304,10 @@ def _apply_mutations(
         new_fm["status"] = "superseded"
         new_fm["superseded_by"] = [winner_uid]
         new_fm["ever_multi_member"] = True
-        writes.append((path, render(new_fm, body, original=_read(root, path))))
+        if two:
+            pending[path] = (new_fm, body)
+        else:
+            writes.append((path, render(new_fm, body, original=_read(root, path))))
     # Prior-superseded members: re-point superseded_by at the new winner so the
     # audit symmetry check (each superseded member points to the sole active
     # winner, and the winner's replaces lists it) holds after a re-resolve.
@@ -283,7 +316,10 @@ def _apply_mutations(
         new_fm["status"] = "superseded"
         new_fm["superseded_by"] = [winner_uid]
         new_fm["ever_multi_member"] = True
-        writes.append((path, render(new_fm, body, original=_read(root, path))))
+        if two:
+            pending[path] = (new_fm, body)
+        else:
+            writes.append((path, render(new_fm, body, original=_read(root, path))))
 
     if dry_run:
         print("dry-run: would write the following:")
@@ -292,7 +328,20 @@ def _apply_mutations(
             print(f"  LOSER  {visible(path)}: status=superseded, superseded_by=[{visible(winner_uid)}]")
         for path, fm, _ in prior_superseded:
             print(f"  REPOINT {visible(path)}: superseded_by re-pointed to [{visible(winner_uid)}]")
+        if two:
+            return (winner_path, [path for path, fm, _ in losers]
+                    + [path for path, fm, _ in prior_superseded])
         return (winner_path, [p for p, _ in writes])
+
+    if two:
+        # The write lock is already held (main takes it around the mutation
+        # block), so recompute_group can refresh every other live member of the
+        # topic group, including alias-merged topics, in one pass.
+        topic = winner_fm.get("decision_topic")
+        all_writes = recompute_group(root, topic, pending=pending, write_date=date.today().isoformat())
+        for path, text in all_writes:
+            write_text_inside(root, path, text)
+        return (winner_path, [path for path, _ in all_writes if path != winner_path])
 
     # Members come from a walk that never yields a symlink; the write refuses
     # one all the same, so a link swapped in after the walk is not followed.
@@ -491,7 +540,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         roots = _default_paths()
 
-    root, members, prior_superseded = _find_group(roots, args.topic)
+    try:
+        root, members, prior_superseded = _find_group(roots, args.topic)
+    except FolderFormatError as exc:
+        print(f"error: {visible(exc)}; nothing changed.", file=sys.stderr)
+        return 2
     if len(members) == 0:
         print(f"no live members of decision_topic '{args.topic}' found.")
         return 0
@@ -534,20 +587,37 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: {exc}; nothing changed.", file=sys.stderr)
         return 2
 
-    winner_path, loser_paths = _apply_mutations(
-        root, members, winner_idx, args.dry_run, prior_superseded
-    )
-    try:
-        snooze_path = _delete_snooze(root, args.topic, args.dry_run)
-    except OSError as exc:
-        print(f"error: {exc}; the members are rewritten but nothing is committed.",
-              file=sys.stderr)
-        return 2
+    # The write lock (a no-op for a 1.x folder) is held across every mutation
+    # and the commit so the canonical 2.0 recompute sees a stable group; a
+    # dry run takes no lock and writes nothing.
+    with nullcontext() if args.dry_run else holding(root):
+        if folder_form(root) == "2.0" and not args.dry_run:
+            # The group is re-read under the lock: members may have changed
+            # while the lock was awaited, and the 2.0 recompute needs the
+            # current state.
+            chosen_uid = members[winner_idx][1].get("uid")
+            root, members, prior_superseded = _find_group([root], args.topic)
+            winner_idx = _choose_winner_uid(members, chosen_uid) if len(members) > 1 else None
+            if winner_idx is None:
+                print(
+                    f"error: the members of '{args.topic}' changed while the write lock was awaited; nothing changed.",
+                    file=sys.stderr,
+                )
+                return 2
+        winner_path, loser_paths = _apply_mutations(
+            root, members, winner_idx, args.dry_run, prior_superseded
+        )
+        try:
+            snooze_path = _delete_snooze(root, args.topic, args.dry_run)
+        except OSError as exc:
+            print(f"error: {exc}; the members are rewritten but nothing is committed.",
+                  file=sys.stderr)
+            return 2
 
-    touched = [winner_path, *loser_paths]
-    if snooze_path is not None:
-        touched.append(snooze_path)
-    _commit_resolution(root, args.topic, touched, args.dry_run, git, repo_root)
+        touched = [winner_path, *loser_paths]
+        if snooze_path is not None:
+            touched.append(snooze_path)
+        _commit_resolution(root, args.topic, touched, args.dry_run, git, repo_root)
 
     print(f"resolved '{args.topic}': winner={visible(members[winner_idx][1].get('uid'))}, "
           f"superseded={[visible(fm.get('uid')) for i, (_, fm, _) in enumerate(members) if i != winner_idx]}")
