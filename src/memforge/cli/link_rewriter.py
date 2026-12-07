@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
+from memforge.bundle_migrate import FolderFormatError  # noqa: E402
+from memforge.bundle_write import TwoOhWriteRefused, refuse_if_2_0  # noqa: E402
 from memforge.frontmatter import parse as _mf_parse, has_frontmatter as _mf_has_fm  # noqa: E402
 from memforge.paths import default_memory_paths  # noqa: E402
 from memforge.models import FolderIndex, Link, Memory  # noqa: E402
@@ -721,6 +723,14 @@ def main() -> int:
     if not paths:
         print("no memory folders found", file=sys.stderr)
         return 2
+
+    if args.cmd == "upgrade":
+        for root in paths:
+            try:
+                refuse_if_2_0(root, "memory-link-rewriter upgrade")
+            except (TwoOhWriteRefused, FolderFormatError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
 
     rc = 0
     for root in paths:
