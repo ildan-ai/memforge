@@ -23,7 +23,15 @@ from pathlib import Path
 from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
-from memforge.discovery import access_error, read_text_no_follow, walk_md_files  # noqa: E402
+from memforge.bundle_view import memory_view
+from memforge.discovery import (  # noqa: E402
+    access_error,
+    folder_is_2_0,
+    is_generated_name,
+    read_text_no_follow,
+    walk_md_files,
+)
+from memforge.paths import ARCHIVE_DIRNAMES
 from memforge.frontmatter import parse as _mf_parse  # noqa: E402
 
 
@@ -44,12 +52,18 @@ def parse_frontmatter(text: str) -> dict:
 
 def discover(folder: Path) -> list[Hit]:
     out: list[Hit] = []
-    skip = {"archive", ".git", "__pycache__"}
+    # All archive directory spellings are skipped, not just one literal.
+    skip = {*ARCHIVE_DIRNAMES, ".git", "__pycache__"}
+    # Format detection is folder-wide and constant, so resolve it once.
+    two_oh = folder_is_2_0(folder)
     for path in sorted(walk_md_files(folder)):
         parts = path.relative_to(folder).parts
         if any(p in skip for p in parts):
             continue
         if path.name == "MEMORY.md":
+            continue
+        # Generated maintenance files are not memories in the 2.0 form.
+        if two_oh and is_generated_name(path.name):
             continue
         try:
             text = read_text_no_follow(path, root=folder)
@@ -58,8 +72,14 @@ def discover(folder: Path) -> list[Hit]:
         fm, body = _mf_parse(text)
         if not fm:
             continue
+        # Normalize to the 1.0 field names; an access-label conflict makes the
+        # memory invisible. For 1.0-form frontmatter this keeps the original
+        # mapping object, so 1.x output is unchanged.
+        view = memory_view(fm)
+        if view.unreadable:
+            continue
         out.append(Hit(path=path, folder=folder,
-                       rel=path.relative_to(folder).as_posix(), fm=fm, body=body))
+                       rel=path.relative_to(folder).as_posix(), fm=view.fm, body=body))
     return out
 
 
