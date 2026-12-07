@@ -31,8 +31,11 @@ from memforge.discovery import (
 from memforge.frontmatter import has_frontmatter, parse
 from memforge.paths import ARCHIVE_DIRNAMES
 from memforge.bundle_migrate import FolderFormatError
-from memforge.bundle_view import folder_uid_map, memory_view, uid_resolver
-from memforge.cli.index_gen import index_line_fields
+from memforge.bundle import competing_claim_topics, read_memory
+from memforge.bundle_audit import AuditFinding, audit_2_0, file_findings
+from memforge.bundle_view import folder_uid_map, is_2_0_form, memory_view, uid_resolver
+from memforge.cli._config import default_sensitivity_ceiling, tier_rank
+from memforge.cli.index_gen import _ceiling_ok, index_line_fields
 # S5: caps are single-sourced in memforge.constants so audit, validate, and
 # index-gen cannot drift (closes the 150-vs-180 split).
 from memforge.constants import MEMORY_MD_LINE_CAP, POINTER_LINE_BYTE_CAP
@@ -581,6 +584,17 @@ def _export_tier_gate(
     )
 
 
+# Codes the per-file loop already reports, using the folder's uid map. The shared check
+# resolves a projected superseded_by by file stem, which gives a false conflict when a
+# uid differs from its stem, so its copy of these two is not used.
+_LOOP_REPORTED_CODES = frozenset({"lifecycle_bare_conflict", "access_label_conflict"})
+
+
+def _two_oh_finding_text(finding: AuditFinding) -> str:
+    where = f"{finding.path}: " if finding.path else ""
+    return f"{where}{finding.code}: {finding.detail}"
+
+
 def audit_target(
     target: Path,
     *,
@@ -644,6 +658,16 @@ def audit_target(
     # One pass over the folder so a projected superseded_by path resolves to the
     # replacement's uid, not to its file stem. A 1.x folder never needs it.
     uid_map = folder_uid_map(target) if two_oh else {}
+
+    # The index ceiling and the counts of tier: index files it and access conflicts leave out
+    # of MEMORY.md (invariant 7). A 1.x folder has no default ceiling.
+    index_ceiling = default_sensitivity_ceiling(target, "index") if two_oh else None
+    left_by_ceiling = 0
+    left_by_conflict = 0
+    left_out_files: set[str] = set()
+    # In a 1.x folder only a file that carries an x-memforge- key is checked against the 2.0
+    # invariants; every parsed file is kept so competing claims can be worked out.
+    parsed_1x: list[tuple[str, dict, str]] = []
 
     type_counts = {"user": 0, "feedback": 0, "project": 0, "reference": 0, "other": 0}
     sens_counts = {"public": 0, "internal": 0, "restricted": 0, "privileged": 0, "missing": 0}
@@ -813,10 +837,21 @@ def audit_target(
 
         # Resolve 2.0 form to the 1.0 names the checks below read. A 1.0-form
         # file comes back as the same object, so 1.x output is unchanged.
+        raw_fm = fm
         view = memory_view(
             fm, path_to_uid=uid_resolver(uid_map, fname) if two_oh else None
         )
+
+        # A tier: index file is one MEMORY.md would list: not tier: detail, and a pointer-comparable path.
+        in_index = fname in disk_set and view.fm.get("tier") != "detail"
+
+        if not two_oh:
+            parsed_1x.append((fname, raw_fm, body))
+
         if view.unreadable:
+            if two_oh and in_index:
+                left_by_conflict += 1
+                left_out_files.add(fname)
             # Two access labels that disagree cannot be resolved without making
             # up a policy; every other check on this file would stack on top of
             # a blocker that needs a human decision.
@@ -827,6 +862,9 @@ def audit_target(
             )
             continue
         fm = view.fm
+        if two_oh and in_index and not _ceiling_ok(fm.get("sensitivity"), index_ceiling):
+            left_by_ceiling += 1
+            left_out_files.add(fname)
         if view.result is not None:
             for finding in view.result.findings:
                 if finding.level == "WARN":
@@ -976,6 +1014,53 @@ def audit_target(
                     stale.append(f"{fname} (mtime {mtime_iso}; never read)")
                 else:
                     stale.append(f"{fname} (mtime {mtime_iso})")
+
+    # MEMORY.md legitimately leaves these out (SPEC invariant 7), so they are not orphans.
+    if left_out_files:
+        left_out_texts = {f"Orphan file (no pointer): {f}" for f in left_out_files}
+        violations[:] = [v for v in violations if v not in left_out_texts]
+        orphan_files[:] = [f for f in orphan_files if f not in left_out_files]
+
+    # ---- 2.0 invariants 29 to 31 and ceiling accounting ----
+    two_oh_findings: list[AuditFinding] = []
+    try:
+        if two_oh:
+            two_oh_findings = audit_2_0(target)
+        else:
+            prefixed = [(n, f) for n, f, _ in parsed_1x if is_2_0_form(f)]
+            if prefixed:
+                claim_topics = competing_claim_topics(
+                    (read_memory(dict(f)), b) for _, f, b in parsed_1x
+                )
+                for n, f in prefixed:
+                    topic = read_memory(dict(f)).values.get("decision_topic")
+                    competing = isinstance(topic, str) and topic in claim_topics
+                    two_oh_findings.extend(file_findings(f, n, competing_claim=competing))
+    except Exception as exc:  # noqa: BLE001
+        # A violation, not a note: a silent skip would pass a folder whose labels are wrong.
+        violations.append(
+            f"2.0 invariants did not run ({type(exc).__name__}: {exc}); "
+            "they are unverified for this folder"
+        )
+    for finding in two_oh_findings:
+        if finding.code in _LOOP_REPORTED_CODES:
+            continue
+        (violations if finding.level == "BLOCKER" else health).append(
+            _two_oh_finding_text(finding)
+        )
+    if two_oh:
+        if left_by_ceiling or left_by_conflict:
+            health.append(
+                f"MEMORY.md leaves out {left_by_ceiling + left_by_conflict} tier: index file(s): "
+                f"{left_by_ceiling} above the index ceiling '{index_ceiling}', "
+                f"{left_by_conflict} with an access_label_conflict"
+            )
+        for section, code in (("index", "index_ceiling_raised"), ("recall", "recall_ceiling_raised")):
+            ceiling = index_ceiling if section == "index" else default_sensitivity_ceiling(target, "recall")
+            if ceiling is not None and tier_rank(ceiling) > tier_rank("internal"):
+                health.append(
+                    f"{code}: {section}.sensitivity_max is '{ceiling}', above the default 'internal'"
+                )
 
     # ---- v0.6.1 always-set budget (advisory WARN, never BLOCKER) ----
     # The always-set is injected on every recall query, so it is the recurring
