@@ -710,7 +710,7 @@ def tier2_findings(
     return out
 
 
-_OPERATIONS = ("resolve", "snooze", "alias", "config-major", "config", "drop", "waiver")
+_OPERATIONS = ("resolve", "snooze", "alias", "config-major", "config", "drop", "waiver", "migrate")
 
 # A committed link chain longer than this is not followed further; the file
 # system refuses far shorter chains (ELOOP), so the loader reads nothing there.
@@ -749,14 +749,21 @@ def _anchor_uids(groups: dict[str, list]) -> set[str]:
     return anchors
 
 
+_MIGRATE_ARGUMENTS = ("2.0", "1.x")
+
+
 def _commit_operation(subject: str) -> tuple[Optional[str], str]:
     """Return (operation, argument) for a `memforge: <operation> <argument>`
     subject, or (None, "") for any other subject. `config-major` counts as
-    `config`: both are config commits (SPEC.md §"Config file")."""
+    `config`: both are config commits (SPEC.md §"Config file").
+    `migrate` counts only for the arguments `2.0` and `1.x`; any other
+    argument is no prefix."""
     for op in _OPERATIONS:
         prefix = f"memforge: {op}"
         if subject == prefix or subject.startswith(prefix + " "):
             rest = subject[len(prefix):].split()
+            if op == "migrate" and (not rest or rest[0] not in _MIGRATE_ARGUMENTS):
+                return None, ""
             return ("config" if op == "config-major" else op), (rest[0] if rest else "")
     return None, ""
 
@@ -807,6 +814,8 @@ def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict
 
     A file whose frontmatter does not decode or parse yields {}: it carries no
     authority fields, so a member that loses them reads as changed, not clean.
+    A 2.0-form file is read as its 1.0-named view, so authority is compared
+    by meaning in either form.
     """
     if rev is None:
         return None
@@ -817,7 +826,8 @@ def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict
         text = proc.stdout.decode("utf-8")
     except UnicodeDecodeError:
         return {}
-    return parse(text)[0]
+    fm = parse(text)[0]
+    return dict(memory_view(fm).fm)
 
 
 def _tree(repo: _Repo, rev: str) -> Optional[dict[str, tuple[bytes, str]]]:
@@ -985,9 +995,10 @@ def _alias_changed(
 
 
 def _in_archive(store: PurePosixPath, path: str) -> bool:
-    """True for a path under an `archive/` folder of the store, which the live
+    """True for a path under an `archive/` or `.archive/` folder of the store, which the live
     set (`collect_state`) leaves out."""
-    return "archive" in PurePosixPath(path).relative_to(store).parts
+    parts = PurePosixPath(path).relative_to(store).parts
+    return "archive" in parts or ".archive" in parts
 
 
 _AUTHORITY_MESSAGE = "without `memforge: resolve` prefix for its decision_topic"
@@ -1058,6 +1069,85 @@ def _memory_kinds(
     return out
 
 
+_MIGRATE_CONFIG_LITERAL = (".memforge", "config.yaml")
+
+
+def _config_by_meaning(text: Optional[str]) -> Optional[dict[str, Any]]:
+    """The config mapping without the two keys a migrate commit may change
+    (`spec_version` and `migrate.auto`), so two configs that differ only there
+    compare equal. Absent or empty text is an empty mapping; text that does not
+    parse to a mapping is None, which never compares equal (fail closed)."""
+    if text is None:
+        return {}
+    try:
+        data = yaml.safe_load(text)
+    except Exception:
+        return None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        return None
+    rest = {k: v for k, v in data.items() if k not in ("spec_version", "migrate")}
+    if "migrate" in data:
+        migrate = data["migrate"]
+        if isinstance(migrate, dict):
+            others = {k: v for k, v in migrate.items() if k != "auto"}
+            if others:
+                rest["migrate"] = others
+        else:
+            rest["migrate"] = migrate
+    return rest
+
+
+def _same_config(a: Any, b: Any) -> bool:
+    """Equality that also requires equal types, so `1` and `true` differ."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_config(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_config(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _migrate_config_ok(
+    repo: _Repo, store: PurePosixPath, parent: Optional[str], sha: str, path: str
+) -> bool:
+    """True when `path` is the store's own config file, reached through no
+    link before or after the commit, and its content differs between `parent`
+    and `sha` only in `spec_version` and `migrate.auto`. The file must
+    exist after the commit; it may be absent before it. A file that is
+    listed but cannot be read is not absent."""
+    literal = str(store.joinpath(*_MIGRATE_CONFIG_LITERAL))
+    if path != literal:
+        return False
+    texts: list[Optional[str]] = []
+    for rev in (parent, sha):
+        if rev is None:
+            texts.append(None)
+            continue
+        passed, final = _opened_path(repo, rev, literal)
+        if passed or final != literal:
+            return False
+        tree = _tree(repo, rev)
+        if tree is None:
+            return False
+        if literal not in tree:
+            if rev == sha:
+                return False
+            texts.append(None)
+            continue
+        proc = repo.run("cat-file", "blob", f"{rev}:{literal}")
+        if proc.returncode != 0:
+            return False
+        try:
+            texts.append(proc.stdout.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+    before, after = _config_by_meaning(texts[0]), _config_by_meaning(texts[1])
+    return before is not None and after is not None and _same_config(before, after)
+
+
 def _commit_findings(
     repo: _Repo,
     store: PurePosixPath,
@@ -1089,7 +1179,11 @@ def _commit_findings(
                 "BLOCKER", "waiver edit", p,
                 "outside a `memforge: waiver` commit that touches only the waiver file",
             ))
-        if key in gated.configs and (op != "config" or len(paths) > 1):
+        if (
+            key in gated.configs
+            and (op != "config" or len(paths) > 1)
+            and not (op == "migrate" and _migrate_config_ok(repo, store, parent, sha, p))
+        ):
             out.append((
                 "BLOCKER", "config edit", p,
                 "outside a `memforge: config` commit that touches only the config file",
