@@ -258,15 +258,15 @@ def test_ancestor_archive_directory_does_not_hide_the_store(tmp_path: Path, ance
     assert "u-bad" in by_uid
 
 
-def test_one_x_ancestor_named_archive_is_still_skipped(tmp_path: Path) -> None:
-    """1.x behavior is kept byte for byte: a store below a directory named archive is not audited."""
+def test_one_x_ancestor_named_archive_does_not_hide_the_store(tmp_path: Path) -> None:
+    """A 1.x store below a directory named archive is audited: only archive folders below the store are pruned."""
     folder = tmp_path / "archive" / "store"
     folder.mkdir(parents=True)
     _write(folder / "bad.md", "---\nname: Bad\nuid: u-bad\nstatus: bogus\ntype: feedback\n---\n\nbody\n")
     blockers, _majors, _warns = run_concurrency_audit(folder, skip_tier2=True)
-    assert blockers == []
+    assert any("invalid status value 'bogus'" in message for _, message in blockers)
     _groups, by_uid = collect_state(folder)
-    assert "u-bad" not in by_uid
+    assert "u-bad" in by_uid
 
 
 def test_two_oh_store_under_an_ancestor_named_archive_is_audited(tmp_path: Path) -> None:
