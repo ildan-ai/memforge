@@ -35,6 +35,10 @@
 #
 # Defaults: memforge.paths.default_memory_paths() (per-cwd memory folder +
 # global memory folder). Override with --path (repeatable).
+#
+# A 2.0 folder also gets every index.md written or checked from
+# memforge.bundle_index.build_indexes; a stale index.md of a folder with no
+# memories is removed; the write holds the folder write lock.
 
 from __future__ import annotations
 
@@ -65,6 +69,12 @@ from memforge.frontmatter import has_frontmatter, load_bounded, parse as _mf_par
 from memforge import recall as _recall  # noqa: E402  (v0.6.0 recall index)
 from memforge.recall import FRONTMATTER_READ_BYTES  # noqa: E402
 from memforge.cli._concurrency_audit import _is_valid_slug  # noqa: E402
+
+from memforge.bundle_index import IndexEntry, IndexFrontmatterError, build_indexes  # noqa: E402
+from memforge.bundle_write import holding  # noqa: E402
+from memforge.discovery import _folder_names, _open_folder, _open_for_write, walk_md_files  # noqa: E402
+from memforge.bundle_migrate import FolderFormatError  # noqa: E402
+from memforge.discovery import folder_form  # noqa: E402
 
 try:
     import yaml  # type: ignore
@@ -1153,12 +1163,184 @@ def default_paths() -> list[Path]:
     return [p for p in default_memory_paths() if os.path.exists(p) or access_error(p)]
 
 
+def _is_2_0_quiet(folder: Path) -> bool:
+    """True iff `folder` is a 2.0 folder; a broken config reads as 1.x without a warning (the readers already warn)."""
+    try:
+        return folder_form(folder) == "2.0"
+    except FolderFormatError:
+        return False
+
+
+def _okf_index_texts(folder: Path, ceiling: Optional[str]) -> Optional[dict[str, str]]:
+    failed = False
+    entries = []
+    for path in walk_md_files(folder, skip_dirs=ARCHIVE_DIRNAMES):
+        rel = path.relative_to(folder).as_posix()
+        if any(part.startswith(".") for part in rel.split("/")):
+            continue
+        if path.name.lower() == "memory.md" or is_generated_name(path.name):
+            continue
+        shown = _LINE_CONTROL_CHARS.sub(" ", str(path))
+        try:
+            text = read_text_no_follow(path, root=folder)
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.stderr.write(
+                f"error: {shown}: cannot read file: {visible(exc)}; index.md not built\n"
+            )
+            failed = True
+            continue
+        try:
+            fm = parse_frontmatter(text)
+        except Exception as exc:
+            sys.stderr.write(
+                f"error: {shown}: cannot parse frontmatter: {visible(exc)}; index.md not built\n"
+            )
+            failed = True
+            continue
+        if not fm:
+            continue
+        entries.append(IndexEntry(rel, fm))
+    root_path = folder / "index.md"
+    existing: Optional[str] = None
+    if os.path.lexists(root_path):
+        shown = _LINE_CONTROL_CHARS.sub(" ", str(root_path))
+        try:
+            existing = read_bytes_no_follow(root_path, root=folder).decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            sys.stderr.write(
+                f"error: {shown}: cannot read index.md: {visible(exc)}; index.md not built\n"
+            )
+            failed = True
+    if failed:
+        return None
+    shown = _LINE_CONTROL_CHARS.sub(" ", str(folder))
+    try:
+        return build_indexes(
+            entries,
+            root_title=load_preamble(folder)["title"],
+            ceiling=ceiling or "internal",
+            existing_root_index=existing,
+        )
+    except (ValueError, IndexFrontmatterError) as exc:
+        sys.stderr.write(f"error: {shown}: cannot build index.md: {visible(exc)}\n")
+        return None
+
+
+def _stale_index_paths(folder: Path, keep: set[str]) -> list[str]:
+    stale: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames if d not in ARCHIVE_DIRNAMES and not d.startswith(".")
+        ]
+        for name in filenames:
+            if name != "index.md":
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                continue
+            if not os.path.isfile(full):
+                continue
+            rel = Path(dirpath).joinpath(name).relative_to(folder).as_posix()
+            if rel in keep:
+                continue
+            stale.append(rel)
+    stale.sort()
+    return stale
+
+
+def _index_state(folder: Path, texts: dict[str, str]) -> list[tuple[str, str]]:
+    state: list[tuple[str, str]] = []
+    for rel, text in texts.items():
+        target = folder.joinpath(*rel.split("/"))
+        try:
+            data = read_bytes_no_follow(target, root=folder)
+        except FileNotFoundError:
+            state.append((rel, "missing"))
+            continue
+        except OSError:
+            state.append((rel, "unreadable"))
+            continue
+        if data != text.encode("utf-8"):
+            state.append((rel, "differs"))
+    for rel in _stale_index_paths(folder, set(texts)):
+        state.append((rel, "stale"))
+    state.sort()
+    return state
+
+
+def _unlink_inside(root: Path, path: Path) -> None:
+    """Remove `path` under `root`, refusing a folder on the way that is a symlink or leaves `root`.
+
+    The containment check runs on every platform. Where the platform allows dir_fd the unlink is then
+    relative to the opened folder, so a folder swapped for a link after the check is not followed.
+    Elsewhere only the short gap between the check and the unlink remains, the same residual
+    write_text_inside documents for a write.
+    """
+    names = _folder_names(root, path, SymlinkWriteRefused, "remove")
+    if os.unlink in os.supports_dir_fd and os.open in os.supports_dir_fd:
+        fd = _open_folder(root, names, path, SymlinkWriteRefused, "remove")
+        try:
+            os.unlink(path.name, dir_fd=fd)
+        finally:
+            os.close(fd)
+    else:
+        if os.path.islink(path):
+            raise SymlinkWriteRefused(f"refusing to remove a symlink: {path}")
+        os.unlink(path)
+
+
+def _write_okf_indexes(folder: Path, texts: dict[str, str]) -> int:
+    rc = 0
+    for rel, text in sorted(texts.items()):
+        target = folder.joinpath(*rel.split("/"))
+        try:
+            if read_bytes_no_follow(target, root=folder) == text.encode("utf-8"):
+                continue
+        except OSError:
+            pass
+        data = text.encode("utf-8")
+        try:
+            fd = _open_for_write(folder, target)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except (SymlinkWriteRefused, OSError) as exc:
+            sys.stderr.write(f"error: {visible(exc)}\n")
+            rc = 1
+            continue
+        print(f"WROTE {visible(target)}")
+    for rel in _stale_index_paths(folder, set(texts)):
+        path = folder.joinpath(*rel.split("/"))
+        try:
+            _unlink_inside(folder, path)
+        except (SymlinkWriteRefused, OSError) as exc:
+            sys.stderr.write(f"error: {visible(exc)}\n")
+            rc = 1
+            continue
+        print(f"REMOVED {visible(path)}")
+    return rc
+
+
 def process(
     folder: Path,
     mode: str,
     viewer_tier: Optional[str] = None,
     viewer_teams: Optional[list[str]] = None,
     with_recall_index: bool = False,
+) -> int:
+    two_oh = os.path.isdir(folder) and _is_2_0_quiet(folder)
+    if mode == "write" and two_oh:
+        with holding(folder):
+            return _process(folder, mode, viewer_tier, viewer_teams, with_recall_index, two_oh)
+    return _process(folder, mode, viewer_tier, viewer_teams, with_recall_index, two_oh)
+
+
+def _process(
+    folder: Path,
+    mode: str,
+    viewer_tier: Optional[str] = None,
+    viewer_teams: Optional[list[str]] = None,
+    with_recall_index: bool = False,
+    two_oh: bool = False,
 ) -> int:
     if not os.path.exists(folder) and access_error(folder) is None:
         sys.stderr.write(f"error: folder does not exist: {visible(folder)}\n")
@@ -1188,6 +1370,9 @@ def process(
     if viewer_tier is not None or viewer_teams:
         files = apply_rbac_filter(files, viewer_tier, viewer_teams or [])
     output = render(folder, files, viewer_tier, viewer_teams, ceiling)
+    okf: Optional[dict[str, str]] = None
+    if two_oh and mode != "print":
+        okf = _okf_index_texts(folder, ceiling)
     target = folder / "MEMORY.md"
     if mode == "print":
         sys.stdout.write(output)
@@ -1200,12 +1385,32 @@ def process(
         except (OSError, UnicodeDecodeError) as exc:
             sys.stderr.write(f"error: cannot read {visible(target)}: {visible(exc)}\n")
             return 1
-        if existing == output:
+        memory_ok = existing == output
+        if two_oh:
+            if okf is None:
+                if not memory_ok:
+                    print(f"DRIFT {visible(folder)} ({len(files)} index files)")
+                _warn_parentless(folder)
+                return 1
+            drift = _index_state(folder, okf)
+            if memory_ok and not drift:
+                print(f"OK   {visible(folder)} ({len(files)} index files)")
+                _warn_parentless(folder)
+                return rc
+            if not memory_ok:
+                print(f"DRIFT {visible(folder)} ({len(files)} index files)")
+            for rel, reason in drift:
+                print(f"DRIFT {visible(folder / rel)} (index.md {reason})")
+            _warn_parentless(folder)
+            return 1
+        if memory_ok:
             print(f"OK   {visible(folder)} ({len(files)} index files)")
             _warn_parentless(folder)
             return rc
         print(f"DRIFT {visible(folder)} ({len(files)} index files)")
         _warn_parentless(folder)
+        return 1
+    if two_oh and okf is None:
         return 1
     try:
         write_text_inside(folder, target, output)
@@ -1218,6 +1423,9 @@ def process(
         return 1
     print(f"WROTE {visible(target)} ({len(files)} index files)")
     _warn_parentless(folder)
+    if two_oh:
+        if _write_okf_indexes(folder, okf) != 0:
+            rc = 1
     if with_recall_index:
         try:
             payload = _recall.build_index(folder)
