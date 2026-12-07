@@ -32,8 +32,9 @@ from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside  # noqa: E402
-from memforge.discovery import access_error, read_text_no_follow  # noqa: E402
+from memforge.discovery import access_error, folder_is_2_0, is_generated_name, read_text_no_follow  # noqa: E402
 from memforge.frontmatter import parse  # noqa: E402
+from memforge.bundle_view import memory_view  # noqa: E402
 
 
 def _default_path() -> Path:
@@ -135,16 +136,28 @@ def collect_catalog(
     lines: list[str] = []
     warnings: list[str] = []
 
+    # A generated index.md or log.md is not a memory, but only in a 2.0 folder: a
+    # 1.x folder may hold a memory with that name.
+    skip_generated = folder_is_2_0(folder)
+
     candidates = sorted(folder.glob("*.md"))
     idx = 0
     for f in candidates:
         if f.name == "MEMORY.md":
+            continue
+        if skip_generated and is_generated_name(f.name):
             continue
         try:
             text = read_text_no_follow(f, root=folder)
         except (OSError, UnicodeDecodeError):
             continue
         fm, _ = parse(text)
+        # Resolve 2.0-form frontmatter to 1.0 names; a 1.0-form file is unchanged.
+        # An unreadable memory is left out entirely (it never reaches a dispatcher).
+        view = memory_view(fm)
+        if view.unreadable:
+            continue
+        fm = view.fm
         name = str(fm.get("name", ""))
         type_ = str(fm.get("type", ""))
         desc = str(fm.get("description", ""))
