@@ -7,9 +7,13 @@ test_concurrency_audit_git_lookup.py.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -198,6 +202,272 @@ def test_write_lock_fail_open_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         with write_lock(tmp_path):
             body_ran = True
     assert not body_ran, "the body of write_lock ran despite the lock error"
+
+
+# ---------------------------------------------------------------------------
+# first-use create race
+# ---------------------------------------------------------------------------
+
+
+def _install_open(monkeypatch: pytest.MonkeyPatch, fake) -> None:
+    """Replace os.open with *fake* and keep it eligible for the dir_fd branch."""
+    monkeypatch.setattr(os, "open", fake)
+    monkeypatch.setattr(os, "supports_dir_fd", set(os.supports_dir_fd) | {fake})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs the dir_fd open branch")
+def test_first_use_create_race_is_absorbed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A competing first caller that creates write.lock between this
+    caller's pre-checks and its open must not break the lock open."""
+    raced = {"hit": False}
+    real_open = os.open
+
+    def fake(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "write.lock" and dir_fd is not None and not raced["hit"]:
+            # The competitor wins the race: it creates the lock file first.
+            os.close(
+                real_open("write.lock", os.O_RDWR | os.O_CREAT, 0o644, dir_fd=dir_fd)
+            )
+            raced["hit"] = True
+        # A plain O_CREAT open may see ENOENT from the kernel during the
+        # race; only when O_EXCL is absent does this matter.
+        if (
+            path == "write.lock"
+            and dir_fd is not None
+            and flags & os.O_CREAT
+            and not flags & os.O_EXCL
+        ):
+            raise FileNotFoundError(
+                errno.ENOENT, "No such file or directory", "write.lock"
+            )
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    _install_open(monkeypatch, fake)
+    body_ran = False
+    with write_lock(tmp_path):
+        body_ran = True
+    assert raced["hit"], "the fake never simulated the competing creator"
+    assert body_ran, "the body did not run after the race was absorbed"
+    assert (tmp_path / ".memforge" / "write.lock").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs the dir_fd open branch")
+def test_lock_vanishing_between_opens_is_retried(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The lock file vanishing between the two opens inside the retry loop
+    must be absorbed, not surfaced as an error."""
+    vanished = {"hit": False}
+    real_open = os.open
+
+    def fake(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "write.lock" and dir_fd is not None and not flags & os.O_CREAT:
+            if not vanished["hit"]:
+                # Delete the pre-existing file so the follow-up open sees
+                # the vanish window once.
+                os.unlink("write.lock", dir_fd=dir_fd)
+                vanished["hit"] = True
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    _install_open(monkeypatch, fake)
+    dot = tmp_path / ".memforge"
+    dot.mkdir()
+    (dot / "write.lock").write_text("", encoding="utf-8")
+    body_ran = False
+    with write_lock(tmp_path):
+        body_ran = True
+    assert body_ran, "the body did not run after the vanish was retried"
+    assert vanished["hit"], "the fake never simulated the vanish"
+    assert (dot / "write.lock").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs the dir_fd open branch")
+def test_lock_open_retry_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A persistent failure must stop after the bounded attempt count, not
+    spin forever."""
+    calls: list[int] = []
+    real_open = os.open
+
+    def fake(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "write.lock" and dir_fd is not None:
+            if flags & os.O_EXCL:
+                # The exclusive create keeps failing, so the loop never
+                # makes progress.
+                raise FileExistsError(errno.EEXIST, "exists", "write.lock")
+            calls.append(1)
+            raise FileNotFoundError(errno.ENOENT, "gone", "write.lock")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    _install_open(monkeypatch, fake)
+    with pytest.raises(FileNotFoundError):
+        with write_lock(tmp_path):
+            pass
+    assert len(calls) == bundle_store._LOCK_OPEN_ATTEMPTS, (
+        f"expected {bundle_store._LOCK_OPEN_ATTEMPTS} attempts, saw {len(calls)}"
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink test does not apply on Windows")
+def test_dangling_lock_symlink_race_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A dangling write.lock symlink planted after the pre-check must be
+    refused without creating the missing target."""
+    monkeypatch.setattr(bundle_store, "_is_symlink", lambda _p: False)
+    dot = tmp_path / ".memforge"
+    dot.mkdir()
+    (dot / "write.lock").symlink_to(tmp_path / "missing_target")
+    with pytest.raises(OSError):
+        with write_lock(tmp_path):
+            pass
+    assert not (tmp_path / "missing_target").exists()
+
+
+def test_fallback_open_used_without_dir_fd_support(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Without dir_fd support the pathname open branch is used, and the
+    lock still opens without a directory descriptor."""
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    real_open = os.open
+    seen_dir_fds: list[int | None] = []
+
+    def fake(path, flags, mode=0o777, *, dir_fd=None):
+        if str(path).endswith("write.lock"):
+            seen_dir_fds.append(dir_fd)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", fake)
+    body_ran = False
+    with write_lock(tmp_path):
+        body_ran = True
+    assert body_ran, "the body did not run on the pathname fallback"
+    assert (tmp_path / ".memforge" / "write.lock").is_file()
+    assert seen_dir_fds, "the lock open was never observed"
+    assert all(fd is None for fd in seen_dir_fds), (
+        f"dir_fd leaked into the fallback open: {seen_dir_fds[:3]}"
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink test does not apply on Windows")
+def test_fallback_refuses_lock_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The pathname fallback branch must refuse a write.lock symlink, both
+    via the pre-check and via O_NOFOLLOW when the pre-check is bypassed."""
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    dot = tmp_path / ".memforge"
+    dot.mkdir()
+    target = tmp_path / "target"
+    target.write_text("innocent", encoding="utf-8")
+    (dot / "write.lock").symlink_to(target)
+
+    # The pre-check catches the symlink before any open happens.
+    with pytest.raises(OSError, match="symbolic link"):
+        with write_lock(tmp_path):
+            pass
+
+    # On platforms without O_NOFOLLOW the fallback cannot refuse at open
+    # time, so the second part does not apply there.
+    if not hasattr(os, "O_NOFOLLOW"):
+        return
+
+    # With the pre-check bypassed, O_NOFOLLOW at open time is the last
+    # line of defence and must still refuse.
+    monkeypatch.setattr(bundle_store, "_is_symlink", lambda _p: False)
+    with pytest.raises(OSError):
+        with write_lock(tmp_path):
+            pass
+    # The symlink target must be untouched.
+    assert target.read_text(encoding="utf-8") == "innocent"
+
+
+def test_fresh_folder_two_threads_stress(tmp_path: Path) -> None:
+    """Two threads racing on a fresh folder every round must never see a
+    spurious error from the first-use path."""
+    errors: list[BaseException] = []
+    for i in range(150):
+        folder = tmp_path / f"r{i}"
+        folder.mkdir()
+        barrier = threading.Barrier(2)
+
+        def run() -> None:
+            try:
+                barrier.wait(timeout=30)
+                with write_lock(folder):
+                    pass
+            except BaseException as exc:  # collected, judged after the round
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+            assert not t.is_alive(), "a lock thread never finished"
+    assert not errors, f"races produced errors: {errors[:3]}"
+
+
+_CHILD = (
+    "import sys, pathlib, time\n"
+    "from memforge.bundle_store import write_lock\n"
+    "ready = pathlib.Path(sys.argv[3])\n"
+    "ready.write_text('', encoding='utf-8')\n"
+    "go = pathlib.Path(sys.argv[2])\n"
+    "deadline = time.monotonic() + 60\n"
+    "while not go.exists():\n"
+    "    if time.monotonic() > deadline:\n"
+    "        sys.exit(3)\n"
+    "with write_lock(pathlib.Path(sys.argv[1])):\n"
+    "    pass\n"
+)
+
+
+def test_fresh_folder_two_processes_stress(tmp_path: Path) -> None:
+    """Two child processes racing on a fresh folder every round must both
+    acquire the lock in turn without errors."""
+    # The child imports memforge, so point PYTHONPATH at the package parent.
+    package_parent = str(Path(bundle_store.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        package_parent + os.pathsep + existing if existing else package_parent
+    )
+    failures: list[tuple[int, str]] = []
+    for i in range(20):
+        folder = tmp_path / f"p{i}"
+        folder.mkdir()
+        go = tmp_path / f"go{i}"
+        ready_paths = [tmp_path / f"ready{n}_{i}" for n in range(2)]
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", _CHILD, str(folder), str(go), str(ready)],
+                env=env,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for ready in ready_paths
+        ]
+        # Wait until both children are up before releasing them together.
+        deadline = time.monotonic() + 60
+        while not all(ready.exists() for ready in ready_paths):
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    "children never signalled readiness: "
+                    f"missing {[str(r) for r in ready_paths if not r.exists()]}"
+                )
+            time.sleep(0.01)
+        # Release both children at the same moment.
+        go.write_text("", encoding="utf-8")
+        for p in procs:
+            _out, err = p.communicate(timeout=120)
+            if p.returncode != 0:
+                failures.append((p.returncode, err))
+    assert not failures, f"child processes failed: {failures[:3]}"
 
 
 # =========================================================================
