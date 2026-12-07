@@ -79,14 +79,10 @@ _TEXT_KEYS = ("status", "uid", "decision_topic")
 
 
 def _skipped(path: Path, root: Path, generated_skipped: bool) -> bool:
-    """True for a file the audit leaves out. A 1.x folder keeps the whole-path
-    `archive` check unchanged. Both archive names are pruned below the audited
-    folder, so a 2.0 folder is pruned only below the audited folder and an
-    ancestor directory never hides the store. Generated index.md and log.md
-    are skipped in a 2.0 folder only."""
+    """Archive folders are pruned only below the audited folder, so an
+    ancestor directory never hides a store in any form. Generated index.md
+    and log.md are skipped in a 2.0 folder only."""
     if path.name == "MEMORY.md":
-        return True
-    if not generated_skipped and "archive" in path.parts:
         return True
     try:
         parts = path.relative_to(root).parts
