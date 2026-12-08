@@ -313,13 +313,29 @@ def _open_no_follow(
     return fd
 
 
+def _newline_for(root: Path) -> Optional[str]:
+    """``"\\n"`` when ``root`` is a 2.0 folder (canonical LF), else None (the platform newline, as 1.x writes).
+
+    A config that is not a regular file, or cannot be read or parsed, is not this
+    helper's to refuse: it reports None and the caller's own format check decides.
+    """
+    from memforge.bundle_migrate import FolderFormatError
+
+    if not os.path.isfile(os.path.join(root, ".memforge", "config.yaml")):
+        return None
+    try:
+        return "\n" if folder_form(root) == "2.0" else None
+    except FolderFormatError:
+        return None
+
+
 def write_text_inside(root: Path, path: Path, text: str) -> None:
     """Write ``text`` to ``path`` under ``root`` without following a link.
 
     A link planted in a memory folder would otherwise redirect a tool's write
     to any file the operator can write. The bytes written are the ones
     ``path.write_text(text, encoding="utf-8")`` writes, platform newline
-    translation included.
+    translation included, except in a 2.0 folder, where every line ends in LF.
 
     Refused with :class:`SymlinkWriteRefused`, before anything is truncated:
 
@@ -337,7 +353,8 @@ def write_text_inside(root: Path, path: Path, text: str) -> None:
     and the open are two steps, and the open is by path, so a folder below
     ``root`` swapped for a symlink or junction between them is still followed.
     """
-    with os.fdopen(_open_for_write(root, path), "w", encoding="utf-8") as handle:
+    newline = _newline_for(root)
+    with os.fdopen(_open_for_write(root, path), "w", encoding="utf-8", newline=newline) as handle:
         handle.write(text)
 
 

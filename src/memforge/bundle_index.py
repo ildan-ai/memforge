@@ -33,6 +33,7 @@ except ImportError as e:  # pragma: no cover
         "Install with: pip install PyYAML"
     ) from e
 
+from memforge.bundle import read_memory
 from memforge.cli._config import TIER_ORDER, tier_rank
 from memforge.frontmatter import load_bounded
 
@@ -450,9 +451,11 @@ def _is_listable_entry(fm: Mapping[str, Any], ceiling_rank: int) -> bool:
     An entry is excluded when:
     - ``read_memory(fm).unreadable`` is true (access conflict).
     - ``access`` is set (not None and not empty).
-    - Sensitivity rank exceeds the ceiling rank.
+    - The higher of the bare and prefixed sensitivity labels (SPEC reader
+      rule 3) ranks above the ceiling.
 
-    This mirrors the relevant parts of ``bundle.read_memory`` inline.
+    The access checks mirror ``bundle.read_memory`` inline; the sensitivity
+    label comes from it.
     """
     # -- Access conflict (unreadable) --
     bare_acc = fm.get("access")
@@ -467,9 +470,7 @@ def _is_listable_entry(fm: Mapping[str, Any], ceiling_rank: int) -> bool:
         return False
 
     # -- Sensitivity ceiling --
-    sensitivity = fm.get("sensitivity")
-    if sensitivity is None:
-        sensitivity = "internal"
+    sensitivity = read_memory(dict(fm)).sensitivity
     if not isinstance(sensitivity, str):
         sensitivity = "internal"
     try:

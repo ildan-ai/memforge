@@ -208,6 +208,8 @@ def _write_inside(built_root: Path, relpath: str, text: str) -> None:
     if any(p == "" for p in norm_parts):
         raise BuildError(f"relpath parts must not be empty: {relpath}")
 
+    binary = getattr(os, "O_BINARY", 0)  # Windows only: stop the C runtime turning LF into CRLF
+
     data = text.encode("utf-8")
 
     if os.open in os.supports_dir_fd:
@@ -243,7 +245,7 @@ def _write_inside(built_root: Path, relpath: str, text: str) -> None:
             try:
                 fd = os.open(
                     name,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | binary,
                     0o644,
                     dir_fd=parent_fd,
                 )
@@ -307,7 +309,7 @@ def _write_inside(built_root: Path, relpath: str, text: str) -> None:
 
         # Write the file with O_NOFOLLOW (no symlink following).
         target = built_root / norm
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | binary
         try:
             fd = os.open(str(target), flags, 0o644)
         except OSError as exc:
