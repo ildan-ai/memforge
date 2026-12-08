@@ -385,7 +385,10 @@ def test_a_flagged_output_file_fails_the_export(tmp_path, monkeypatch):
         calls += 1
         if calls == 1:
             return real(program, folder, files)
-        return [Finding(files[0], 1, "detect-secrets:Test", "BLOCKER", "x")]
+        return [
+            Finding(files[0], 1, "detect-secrets:Test", "BLOCKER", "x"),
+            Finding(files[-1], 1, "detect-secrets:Test", "BLOCKER", "x"),
+        ]
 
     monkeypatch.setattr(mf_export, "_detect_secrets_in", wrapper)
 
@@ -461,3 +464,100 @@ def test_the_output_scan_reads_back_what_is_on_disk(
     assert ei.value.code == "output_check_failed"
     assert ei.value.counts.get("output_dlp", 0) >= 1
     assert os.listdir(out) == []
+
+
+@needs_deep
+def test_a_silent_empty_report_refuses_and_writes_nothing(tmp_path, monkeypatch):
+    """A scanner that exits cleanly and reports nothing at all, canary included,
+    did not scan. The export refuses and leaves nothing behind."""
+    monkeypatch.setattr(mf_export, "_detect_secrets_in", lambda *a, **kw: [])
+    store = _store(tmp_path, {
+        "clean.md": mem("mem-2026-01-01-clean-note", "clean"),
+        "leak.md": mem("mem-2026-01-02-leak-note", "leak", body=f"Note: {AWS_KEY}\n"),
+    })
+    out = tmp_path / "out"
+
+    with pytest.raises(ExportError) as ei:
+        export_okf(store, out)
+
+    assert ei.value.code == "deep_dlp_failed"
+    assert not os.path.lexists(out)
+
+
+@needs_deep
+def test_a_report_that_misses_the_canary_in_a_later_chunk_refuses(tmp_path, monkeypatch):
+    """Every chunk must report its canary: the first chunk is scanned for real,
+    the second comes back empty."""
+    monkeypatch.setattr(mf_export, "DEEP_SCAN_CHUNK", 2)
+    real = mf_export._detect_secrets_in
+    calls = 0
+
+    def wrapper(program, folder, files):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real(program, folder, files)
+        return []
+
+    monkeypatch.setattr(mf_export, "_detect_secrets_in", wrapper)
+    store = _store(tmp_path, {
+        "m0.md": mem("mem-2026-01-01-chunk-a", "chunk-a"),
+        "m1.md": mem("mem-2026-01-02-chunk-b", "chunk-b"),
+        "m2.md": mem("mem-2026-01-03-chunk-c", "chunk-c"),
+    })
+    out = tmp_path / "out"
+
+    with pytest.raises(ExportError) as ei:
+        export_okf(store, out)
+
+    assert ei.value.code == "deep_dlp_failed"
+    assert calls == 2
+    assert not os.path.lexists(out)
+
+
+@needs_deep
+def test_a_finding_for_a_file_that_was_not_asked_for_refuses(tmp_path, monkeypatch):
+    """A reported name that is not exactly one of the scanned files, even with
+    the same base name, maps to no memory: refuse rather than guess."""
+
+    def wrapper(program, folder, files):
+        return [
+            Finding(Path("elsewhere") / files[0], 1, "detect-secrets:Test", "BLOCKER", "x"),
+            Finding(files[-1], 1, "detect-secrets:Test", "BLOCKER", "x"),
+        ]
+
+    monkeypatch.setattr(mf_export, "_detect_secrets_in", wrapper)
+    store = _store(tmp_path, {
+        "clean.md": mem("mem-2026-01-01-clean-note", "clean"),
+    })
+    out = tmp_path / "out"
+
+    with pytest.raises(ExportError) as ei:
+        export_okf(store, out)
+
+    assert ei.value.code == "deep_dlp_failed"
+    assert not os.path.lexists(out)
+
+
+@needs_deep
+def test_the_canary_is_asked_for_last_and_never_exported(tmp_path, monkeypatch):
+    """The canary rides every chunk as its last file, is reported by the real
+    scanner, and is not part of the export."""
+    seen = []
+    real = mf_export._detect_secrets_in
+
+    def wrapper(program, folder, files):
+        seen.append([f.name for f in files])
+        return real(program, folder, files)
+
+    monkeypatch.setattr(mf_export, "_detect_secrets_in", wrapper)
+    store = _store(tmp_path, {
+        "clean.md": mem("mem-2026-01-01-clean-note", "clean"),
+    })
+    out = tmp_path / "out"
+    result = export_okf(store, out)
+
+    assert result.included == 1
+    assert seen and all(names[-1] == mf_export.DEEP_CANARY_NAME for names in seen)
+    assert mf_export.DEEP_CANARY_NAME not in tree_text(out)
+    assert mf_export.DEEP_CANARY_NAME not in read_tree(out)

@@ -83,6 +83,18 @@ MAX_BRACKETS = 4000
 # files per detect-secrets call, so a large store stays under the argument-length limit and the per-call timeout
 DEEP_SCAN_CHUNK = 200
 
+# Name of the file written into every scan chunk that the scanner must flag. It is not a numbered memory name.
+DEEP_CANARY_NAME = "canary.md"
+
+
+def _deep_canary_text() -> str:
+    """Text the deep layer must flag. Assembled from parts so this source holds no secret-shaped literal."""
+    return (
+        "aws_access_key_id = " + "AKIA" + "QA7E2ETESTKEY" + "Z4XW" + "\n"
+        + "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+    )
+
+
 # Uid-form tokens are matched case-insensitively, so the pattern is applied
 # to casefolded text. See SPEC.md "Export operation", redaction rules.
 UID_FORM = re.compile(r"mem-\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -453,9 +465,16 @@ def deep_dlp_flagged(program: str, items: list[tuple[str, str]]) -> set[str]:
 
     Each text is written as UTF-8 to a numbered file in a private temporary
     folder and scanned in chunks of DEEP_SCAN_CHUNK files by the same
-    routine memory-dlp-scan uses. A scan that fails, or a finding that names
-    a file this call did not write, raises ExportError("deep_dlp_failed"): a
-    layer that did not run is never taken as a pass.
+    routine memory-dlp-scan uses. Every chunk
+    also holds a canary file the scanner must report: a scan that reports
+    nothing for it did not run, and raises ExportError("deep_dlp_failed").
+    So does a scan that fails, and a finding that names a file this call did
+    not ask for: a layer that did not run is never taken as a pass.
+
+    The canary proves the scanner ran on this folder in this call. detect-secrets
+    lists only files with findings, so a clean file leaves no per-file proof; the
+    failure the canary guards against (a folder the scanner skips) hides every
+    file of the call alike, canary included.
     """
     if not items:
         return set()
@@ -467,19 +486,29 @@ def deep_dlp_flagged(program: str, items: list[tuple[str, str]]) -> set[str]:
             with open(path, "wb") as handle:
                 handle.write(text.encode("utf-8"))
             by_name[name] = key
+        with open(os.path.join(tmp, DEEP_CANARY_NAME), "wb") as handle:
+            handle.write(_deep_canary_text().encode("utf-8"))
+        folder = Path(tmp)
         names = sorted(by_name.keys())
         flagged: set[str] = set()
         for start in range(0, len(names), DEEP_SCAN_CHUNK):
-            chunk = names[start:start + DEEP_SCAN_CHUNK]
+            chunk = [Path(n) for n in names[start:start + DEEP_SCAN_CHUNK]]
+            chunk.append(Path(DEEP_CANARY_NAME))
+            asked = set(chunk)
             try:
-                findings = _detect_secrets_in(program, Path(tmp), [Path(n) for n in chunk])
+                findings = _detect_secrets_in(program, folder, chunk)
             except _DeepScanFailed:
                 raise ExportError("deep_dlp_failed") from None
+            reported: set[Path] = set()
             for finding in findings:
-                key = by_name.get(finding.file.name)
-                if key is None:
+                if finding.file not in asked:
                     raise ExportError("deep_dlp_failed")
-                flagged.add(key)
+                reported.add(finding.file)
+            if Path(DEEP_CANARY_NAME) not in reported:
+                raise ExportError("deep_dlp_failed")
+            for rel in reported:
+                if rel.name != DEEP_CANARY_NAME:
+                    flagged.add(by_name[rel.name])
         return flagged
 
 
