@@ -53,7 +53,9 @@ from memforge.bundle_okf import check_okf, iter_live_files
 from memforge.bundle_view import memory_view, uid_resolver
 from memforge.cli._config import TIER_ORDER, tier_rank
 from memforge.cli._concurrency_audit import _is_valid_slug
-from memforge.cli.dlp_scan import _scan_decoded, check_sensitivity_mismatch
+from memforge.cli.dlp_scan import (_DeepScanFailed, _detect_secrets_in, _scan_decoded, check_sensitivity_mismatch)
+from memforge._programs import ProgramInFolder, find_program_outside
+import tempfile
 from memforge.discovery import (
     LinkReadRefused,
     create_new_inside,
@@ -78,6 +80,20 @@ COPIED_KEYS = (
 )
 MAX_MEMORY_BYTES = 1048576
 MAX_BRACKETS = 4000
+# files per detect-secrets call, so a large store stays under the argument-length limit and the per-call timeout
+DEEP_SCAN_CHUNK = 200
+
+# Name of the file written into every scan chunk that the scanner must flag. It is not a numbered memory name.
+DEEP_CANARY_NAME = "canary.md"
+
+
+def _deep_canary_text() -> str:
+    """Text the deep layer must flag. Assembled from parts so this source holds no secret-shaped literal."""
+    return (
+        "aws_access_key_id = " + "AKIA" + "QA7E2ETESTKEY" + "Z4XW" + "\n"
+        + "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+    )
+
 
 # Uid-form tokens are matched case-insensitively, so the pattern is applied
 # to casefolded text. See SPEC.md "Export operation", redaction rules.
@@ -425,6 +441,97 @@ def _dlp_clean(text: str, relpath: str) -> bool:
     if any(f.severity in ("BLOCKER", "MAJOR") for f in findings):
         return False
     return check_sensitivity_mismatch(text, path, findings) is None
+
+
+def deep_dlp_program(source: Path) -> str:
+    """Absolute path of the detect-secrets program the deep DLP layer runs.
+
+    A public export runs the same deep scan as memory-dlp-scan and
+    does not go ahead without it. Raises ExportError("deep_dlp_unavailable")
+    when the program is not installed (the dlp extra) and
+    ExportError("deep_dlp_refused") when it lies inside the store.
+    """
+    try:
+        program = find_program_outside("detect-secrets", source)
+    except ProgramInFolder:
+        raise ExportError("deep_dlp_refused") from None
+    if program is None:
+        raise ExportError("deep_dlp_unavailable")
+    return program
+
+
+def deep_dlp_flagged(program: str, items: list[tuple[str, str]]) -> set[str]:
+    """Keys of the (key, text) items the detect-secrets layer flags.
+
+    Each text is written as UTF-8 to a numbered file in a private temporary
+    folder and scanned in chunks of DEEP_SCAN_CHUNK files by the same
+    routine memory-dlp-scan uses. Every chunk
+    also holds a canary file the scanner must report: a scan that reports
+    nothing for it did not run, and raises ExportError("deep_dlp_failed").
+    So does a scan that fails, and a finding that names a file this call did
+    not ask for: a layer that did not run is never taken as a pass.
+
+    The canary proves the scanner ran on this folder in this call. detect-secrets
+    lists only files with findings, so a clean file leaves no per-file proof; the
+    failure the canary guards against (a folder the scanner skips) hides every
+    file of the call alike, canary included.
+    """
+    if not items:
+        return set()
+    by_name: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="memforge-dlp-") as tmp:
+        for n, (key, text) in enumerate(items):
+            name = f"{n:06d}.md"
+            path = os.path.join(tmp, name)
+            with open(path, "wb") as handle:
+                handle.write(text.encode("utf-8"))
+            by_name[name] = key
+        with open(os.path.join(tmp, DEEP_CANARY_NAME), "wb") as handle:
+            handle.write(_deep_canary_text().encode("utf-8"))
+        folder = Path(tmp)
+        names = sorted(by_name.keys())
+        flagged: set[str] = set()
+        for start in range(0, len(names), DEEP_SCAN_CHUNK):
+            chunk = [Path(n) for n in names[start:start + DEEP_SCAN_CHUNK]]
+            chunk.append(Path(DEEP_CANARY_NAME))
+            asked = set(chunk)
+            try:
+                findings = _detect_secrets_in(program, folder, chunk)
+            except _DeepScanFailed:
+                raise ExportError("deep_dlp_failed") from None
+            reported: set[Path] = set()
+            for finding in findings:
+                if finding.file not in asked:
+                    raise ExportError("deep_dlp_failed")
+                reported.add(finding.file)
+            if Path(DEEP_CANARY_NAME) not in reported:
+                raise ExportError("deep_dlp_failed")
+            for rel in reported:
+                if rel.name != DEEP_CANARY_NAME:
+                    flagged.add(by_name[rel.name])
+        return flagged
+
+
+def deep_dlp_written(program: str, root) -> int:
+    """Number of files under `root` the deep DLP layer flags, read back from disk.
+
+    The bytes on disk are what leaves the machine, so they are read again
+    here and not taken from the plan. A file that cannot be read, is not
+    UTF-8, or a folder walk that skips an entry raises
+    ExportError(\"deep_dlp_failed\"): a layer that did not see a file is never a pass.
+    """
+    root = Path(root)
+    pairs, skipped = _walk_bundle(root)
+    if skipped:
+        raise ExportError("deep_dlp_failed")
+    items: list[tuple[str, str]] = []
+    for rel, abspath in pairs:
+        try:
+            data = read_bytes_no_follow(abspath, root=root)
+            items.append((rel, data.decode("utf-8")))
+        except (OSError, LinkReadRefused, UnicodeDecodeError):
+            raise ExportError("deep_dlp_failed") from None
+    return len(deep_dlp_flagged(program, items))
 
 
 def _raw(fm: dict, key: str):
@@ -1131,6 +1238,12 @@ def classify_all(source: Path, rels: list[str], tier: str) -> list[Candidate]:
             project_okf(c.result, superseded_by_path=None, competing_claim=False)
         except ValueError:
             c.reason = "bad_stale_after"
+    if tier == "public":
+        live = [c for c in cands if c.reason is None]
+        flagged = deep_dlp_flagged(deep_dlp_program(source), [(c.relpath, c.text) for c in live])
+        for c in live:
+            if c.relpath in flagged:
+                c.reason = "dlp"
     return cands
 
 
@@ -1235,6 +1348,7 @@ def export_okf(source, dest, *, tier="public", to_own_tools=False, into_git=Fals
     The destination is vetted before any memory is read, every included
     memory is projected and redacted, the bytes actually written are
     verified, and a failed check removes everything the run created.
+    A public-tier export also runs the deep DLP layer and refuses when it is not installed.
     See SPEC.md "Export operation".
     """
     source = Path(source)
@@ -1245,6 +1359,7 @@ def export_okf(source, dest, *, tier="public", to_own_tools=False, into_git=Fals
         raise ExportError("internal_needs_own_tools")
     if not os.path.isdir(source):
         raise ExportError("source_missing")
+    program = deep_dlp_program(source) if tier == "public" else None
     check_destination(source, dest, into_git)
 
     cands = classify_all(source, list_candidates(source), tier)
@@ -1290,6 +1405,10 @@ def export_okf(source, dest, *, tier="public", to_own_tools=False, into_git=Fals
         for rel, text in written_plan:
             _write_file(dest, rel, text, created_files, created_dirs)
         counts = verify_export_tree(dest)
+        if program is not None:
+            flagged_out = deep_dlp_written(program, dest)
+            if flagged_out:
+                counts["output_dlp"] = counts.get("output_dlp", 0) + flagged_out
         leaks = sum(find_leaks(text, names) for _rel, text in written_plan)
         leaks += sum(find_leaks(rel, names) for rel, _text in written_plan)
         if leaks:

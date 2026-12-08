@@ -3,7 +3,7 @@
 The command only exposes the public export entry point: it picks the memory
 folder, checks the destination arguments and reports counts. Every safety
 decision lives in :mod:`memforge.export`, so the command cannot weaken what
-leaves the machine.
+leaves the machine. A public-tier export runs the deep DLP scan and refuses when it is not installed.
 """
 
 from __future__ import annotations
@@ -16,6 +16,12 @@ from pathlib import Path
 from memforge._terminal import visible
 from memforge.export import ExportError, export_okf
 from memforge.paths import default_memory_paths
+
+DEEP_DLP_UNAVAILABLE = (
+    "error: a public export needs the deep DLP scan; install it with: "
+    "pip install 'ildan-memforge[dlp]'"
+)
+DEEP_DLP_REFUSED = "error: the detect-secrets program found on PATH lies inside the memory folder and is not run; install it outside the store with: pip install 'ildan-memforge[dlp]'"
 
 
 def _pick_source(explicit: Path | None) -> tuple[Path | None, int]:
@@ -49,7 +55,12 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "--tier",
         choices=("public", "internal"),
         default="public",
-        help="Highest sensitivity the bundle may carry (default: public).",
+        help=(
+            "Highest sensitivity the bundle may carry (default: public). "
+            "A public export also runs the deep DLP scan that memory-dlp-scan runs "
+            "(detect-secrets) and refuses without it; install it with: "
+            "pip install 'ildan-memforge[dlp]'. The internal tier does not run it."
+        ),
     )
     parser.add_argument(
         "--to-own-tools",
@@ -80,7 +91,10 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
 def register(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser(
         "export",
-        help="Write a filtered OKF v0.3 bundle of a memory folder; fails closed.",
+        help=(
+            "Write a filtered OKF v0.3 bundle of a memory folder; fails closed. "
+            "A public export runs the deep DLP scan and needs the dlp extra."
+        ),
     )
     _add_arguments(p)
     p.set_defaults(func=cmd)
@@ -105,8 +119,16 @@ def cmd(args: argparse.Namespace) -> int:
             into_git=args.into_git,
         )
     except ExportError as exc:
+        if exc.code == "deep_dlp_unavailable":
+            print(DEEP_DLP_UNAVAILABLE, file=sys.stderr)
+            return 2
+        if exc.code == "deep_dlp_refused":
+            print(DEEP_DLP_REFUSED, file=sys.stderr)
+            return 2
         print(f"error: {exc}", file=sys.stderr)
-        return 1 if exc.code in ("output_check_failed", "cleanup_failed") else 2
+        return 1 if exc.code in (
+            "output_check_failed", "cleanup_failed", "deep_dlp_failed"
+        ) else 2
     except OSError:
         print("error: export failed", file=sys.stderr)
         return 1
