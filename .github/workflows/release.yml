@@ -4,8 +4,9 @@ on:
   push:
     tags:
       # Release tags only (v<digit>...). Publish is gated by FIVE in-repo
-      # controls: this tag filter; the "Tag is signed and on main" step (a tag
-      # on a commit that never merged to main, or an unsigned or lightweight
+      # controls: this tag filter; the "Tag is signed and on main or a
+      # protected release branch" step (a tag on a commit that is on neither
+      # main nor a protected release branch, or an unsigned or lightweight
       # tag, fails before anything is built); the `test` job (pytest +
       # version-consistency
       # run against the exact tag commit, since ci.yml never sees a tag ref);
@@ -29,8 +30,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag_object: ${{ steps.tag_check.outputs.tag_object }}
-    # A tag ref does NOT trigger ci.yml (it runs only on push/PR to main), so
-    # the tag commit that actually publishes has never been tested by CI. This
+    # A tag ref does NOT trigger ci.yml (it runs only on push/PR to main and
+    # release/**), so the tag commit that actually publishes has never been
+    # tested by CI. This
     # job re-runs the test suite and the version-consistency assertion against
     # the exact tag commit, and build/publish `needs:` it. Do not remove: a
     # green CI run on main earlier is not a guarantee the tag commit is sound.
@@ -38,12 +40,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
-      - name: Tag is signed and on main
+      - name: Tag is signed and on main or a protected release branch
         id: tag_check
         # Anyone who can push a tag can start this workflow. Only a signed,
         # annotated tag on a commit that reached main through review may go
         # on to build and publish. The values come in through env, never
         # through expression text in the script.
+        # A tag commit must be on main, or on origin/release/<MAJOR>.<MINOR>.x
+        # (parsed strictly from the tag) while GitHub reports that branch as
+        # protected against force-push and deletion with required status
+        # checks. See .github/scripts/check_release_branch.py.
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,9 +59,12 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --quiet --no-tags origin main
-          if ! git merge-base --is-ancestor "$COMMIT" FETCH_HEAD; then
-            echo "::error::tag $TAG points at $COMMIT, which is not on main"
-            exit 1
+          if git merge-base --is-ancestor "$COMMIT" FETCH_HEAD; then
+            echo "tag $TAG is on main"
+          else
+            # Not on main: accept only a commit on the protected release
+            # branch for this tag's major.minor (fails closed on any error).
+            python3 .github/scripts/check_release_branch.py
           fi
           ref=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
           if [ "${ref%% *}" != "tag" ]; then
@@ -78,7 +87,7 @@ jobs:
           # The release step later requires the tag to still name this same
           # tag object, so a tag replaced in between is caught there.
           echo "tag_object=${ref##* }" >> "$GITHUB_OUTPUT"
-          echo "OK: $TAG is a verified signed tag on a commit that is on main"
+          echo "OK: $TAG is a verified signed tag on a commit that is on main or a protected release branch"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.11"
