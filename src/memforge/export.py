@@ -386,12 +386,13 @@ class Candidate:
 def split_frontmatter(text: str):
     """Return (fm, body) or None.
 
-    The split works on an LF-normalized copy so files from other editors
-    still parse; the exact original text is never handed back. Anything
-    that cannot be proven well-formed is rejected, because a memory whose
-    frontmatter cannot be parsed cannot be proven safe to include.
+    The split works on an LF-normalized copy so CRLF files (a Windows
+    checkout, an editor) still parse; the exact original text is never
+    handed back. Anything that cannot be proven well-formed is rejected,
+    because a memory whose frontmatter cannot be parsed cannot be proven
+    safe to include.
     """
-    if not text.startswith(frontmatter._OPEN):
+    if not text.startswith((frontmatter._OPEN, "---\r\n")):
         return None
     lf = text.replace("\r\n", "\n").replace("\r", "\n")
     close = frontmatter._close_fence_index(lf)
