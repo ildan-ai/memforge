@@ -50,6 +50,7 @@ from memforge.discovery import (  # noqa: E402
     walk_memory_files,
     write_text_inside,
 )
+from memforge.store_version import refuse_writes  # noqa: E402
 
 # Centralized in memforge.paths (env override -> grandfathered .claude layout if
 # present -> ~/.memforge). Keeps the package IDE/OS-neutral.
@@ -713,6 +714,11 @@ def main() -> int:
     if not paths:
         print("no memory folders found", file=sys.stderr)
         return 2
+
+    if args.cmd in ("rename", "rename-batch", "upgrade") and not args.dry_run:
+        rc = refuse_writes(paths, f"memory-link-rewriter {args.cmd}")
+        if rc is not None:
+            return rc
 
     rc = 0
     for root in paths:

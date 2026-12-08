@@ -16,7 +16,10 @@ existing audit report. Two layers:
     single-file `memforge: snooze <topic>` commit; `topic_aliases` edit on a
     current anchor outside its resolve or single-file `memforge: alias
     <topic>` commit. Authority fields are
-    compared as parsed frontmatter on both sides of each commit. Walks git
+    compared as parsed frontmatter on both sides of each commit. A `memforge: migrate 2.0`
+    or `memforge: migrate 1.x` commit may also change `spec_version` and `migrate.auto` in the
+    config, and memories are compared by parsed value, so moving a key between its bare and
+    `x-memforge-` form is no change. Walks git
     log over an audit window (default 30 days; floored at 30 by spec
     validation).
 
@@ -36,6 +39,7 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, NamedTuple, Optional
 
@@ -44,6 +48,8 @@ import yaml
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
 from memforge.discovery import read_text_no_follow, walk_md_files
 from memforge.frontmatter import has_frontmatter, parse
+from memforge.store_meaning import memory_view, read_memory, values_equal_by_meaning
+from memforge.store_version import is_generated_name, store_is_2_x
 
 
 VALID_STATUSES = {"active", "proposed", "gated", "superseded", "dropped", "archived"}
@@ -72,8 +78,23 @@ Finding = tuple[str, str]  # (severity, message); severity ∈ {"BLOCKER", "MAJO
 _TEXT_KEYS = ("status", "uid", "decision_topic")
 
 
+def _skipped(path: Path, root: Path, generated_skipped: bool) -> bool:
+    """Archive folders are pruned only below the audited folder, so an
+    ancestor directory never hides a store in any form. Generated index.md
+    and log.md are skipped in a 2.0 folder only."""
+    if path.name == "MEMORY.md":
+        return True
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    if "archive" in parts or ".archive" in parts:
+        return True
+    return generated_skipped and is_generated_name(path.name)
+
+
 def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, Any]]]:
-    """Walk all .md files (excluding MEMORY.md and archive/) and parse frontmatter.
+    """Walk all .md files (excluding MEMORY.md and archive folders) and parse frontmatter.
 
     Returns:
       - groups: dict mapping decision_topic slug -> list of (path, fm, body) tuples
@@ -81,10 +102,9 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
     """
     groups: dict[str, list] = defaultdict(list)
     by_uid: dict[str, dict[str, Any]] = {}
+    generated_skipped = store_is_2_x(target)
     for path in sorted(walk_md_files(target)):
-        if path.name == "MEMORY.md":
-            continue
-        if "archive" in path.parts:
+        if _skipped(path, target, generated_skipped):
             continue
         try:
             text = read_text_no_follow(path, root=target)
@@ -95,6 +115,7 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
         fm, body = parse(text)
         if not fm:
             continue
+        fm = dict(memory_view(fm).fm)
         # A file whose identity fields are not text takes no part in the
         # group checks, which use them as keys; tier 1 reports the file.
         if any(fm.get(k) is not None and not isinstance(fm[k], str) for k in _TEXT_KEYS):
@@ -106,6 +127,54 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
         if topic:
             groups[topic].append((path, fm, body))
     return groups, by_uid
+
+
+def collect_archived_uids(target: Path) -> dict[str, dict[str, Any]]:
+    """Map uid -> frontmatter for memories under an `archive/` or `.archive/` folder of the store.
+
+    Only the uid lookup for `replaces` targets uses this map: an archived memory is never a
+    live group member, so it must not be added to `groups`. Archived files are untrusted input:
+    they are read with the same no-follow, in-root read and the same parser as the live walk,
+    and a file that cannot be read or parsed is skipped (its uid counts as not found).
+    A uid claimed by two archived files under different decision topics is left out.
+    """
+    by_uid: dict[str, dict[str, Any]] = {}
+    conflicted: set[str] = set()
+    generated_skipped = store_is_2_x(target)
+    for path in sorted(walk_md_files(target)):
+        if path.name == "MEMORY.md":
+            continue
+        try:
+            parts = path.relative_to(target).parts
+        except ValueError:
+            continue
+        if "archive" not in parts and ".archive" not in parts:
+            continue
+        if generated_skipped and is_generated_name(path.name):
+            continue
+        try:
+            text = read_text_no_follow(path, root=target)
+        except (OSError, ValueError):
+            continue
+        if not has_frontmatter(text):
+            continue
+        try:
+            fm, _ = parse(text)
+            if not fm:
+                continue
+            fm = dict(memory_view(fm).fm)
+        except (ValueError, yaml.YAMLError):
+            continue
+        if any(fm.get(k) is not None and not isinstance(fm[k], str) for k in _TEXT_KEYS):
+            continue
+        uid = fm.get("uid")
+        if uid and isinstance(uid, str):
+            seen = by_uid.setdefault(uid, fm)
+            if seen.get("decision_topic") != fm.get("decision_topic"):
+                # Two archived files claim one uid under different topics:
+                # neither is trusted to answer the cross-topic check.
+                conflicted.add(uid)
+    return {uid: fm for uid, fm in by_uid.items() if uid not in conflicted}
 
 
 # ---------- slug validation ----------
@@ -130,6 +199,7 @@ def tier1_findings(
     target: Path,
     groups: dict[str, list],
     by_uid: dict[str, dict[str, Any]],
+    archived_by_uid: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[Finding]:
     out: list[Finding] = []
 
@@ -154,8 +224,9 @@ def tier1_findings(
 
     # Status enumeration BLOCKER for memories WITHOUT decision_topic.
     # We need to walk every file (not just grouped ones).
+    generated_skipped = store_is_2_x(target)
     for path in sorted(walk_md_files(target)):
-        if path.name == "MEMORY.md" or "archive" in path.parts:
+        if _skipped(path, target, generated_skipped):
             continue
         try:
             text = read_text_no_follow(path, root=target)
@@ -166,6 +237,7 @@ def tier1_findings(
         fm, _ = parse(text)
         if not fm:
             continue
+        fm = dict(memory_view(fm).fm)
         # One wrongly typed field must be a finding for that file, never an
         # exception that ends the pass for every other file.
         for key in _TEXT_KEYS:
@@ -183,7 +255,7 @@ def tier1_findings(
 
     # Per-group invariants.
     for topic, members in groups.items():
-        out.extend(_tier1_group_findings(topic, members, by_uid))
+        out.extend(_tier1_group_findings(topic, members, by_uid, archived_by_uid))
 
     # Cross-topic alias mutuality + cycle detection.
     out.extend(_tier1_alias_findings(groups))
@@ -195,6 +267,7 @@ def _tier1_group_findings(
     topic: str,
     members: list,
     by_uid: dict[str, dict[str, Any]],
+    archived_by_uid: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[Finding]:
     out: list[Finding] = []
 
@@ -226,6 +299,13 @@ def _tier1_group_findings(
             ))
             continue
         winner_uid = sb[0]
+        if not isinstance(winner_uid, str):
+            out.append((
+                "BLOCKER",
+                f"{path.name}: superseded_by entry is not a uid string "
+                f"(got {type(winner_uid).__name__})",
+            ))
+            continue
         if winner_uid not in winners_by_uid:
             out.append((
                 "BLOCKER",
@@ -235,6 +315,8 @@ def _tier1_group_findings(
             continue
         # Symmetric: winner's replaces MUST list this UID.
         winner_replaces = winners_by_uid[winner_uid].get("replaces") or []
+        if not isinstance(winner_replaces, list):
+            winner_replaces = []
         my_uid = fm.get("uid")
         if my_uid not in winner_replaces:
             out.append((
@@ -259,7 +341,18 @@ def _tier1_group_findings(
             ))
         my_topic = fm.get("decision_topic")
         for ref_uid in replaces:
+            if not isinstance(ref_uid, str):
+                out.append((
+                    "BLOCKER",
+                    f"{path.name}: replaces entry is not a uid string "
+                    f"(got {type(ref_uid).__name__})",
+                ))
+                continue
             ref_fm = by_uid.get(ref_uid)
+            if ref_fm is None and archived_by_uid:
+                # SPEC "Status": a superseded memory is archived, so a winner's
+                # `replaces` target is expected there. It is not dangling.
+                ref_fm = archived_by_uid.get(ref_uid)
             if ref_fm is None:
                 out.append((
                     "BLOCKER",
@@ -330,6 +423,8 @@ def _tier1_alias_findings(groups: dict[str, list]) -> list[Finding]:
                 ))
                 continue
             other_aliases = other_anchor.get("topic_aliases") or []
+            if not isinstance(other_aliases, list):
+                other_aliases = []
             if topic in other_aliases:
                 mutual_edges[topic].add(other)
                 mutual_edges[other].add(topic)
@@ -651,6 +746,16 @@ def tier2_findings(
     anchors = _anchor_uids(groups)
     audited = {parts[0] for parts in records}
 
+    repeats: dict[str, str] = {}
+    if any(_commit_operation(parts[3])[0] == "migrate" for parts in records):
+        repeats, problem = _migrate_direction_repeats(repo, store)
+        if problem:
+            out.append((
+                "WARN",
+                f"Tier 2 migrate alternation check SKIPPED: {problem}; "
+                "the alternation window was NOT evaluated",
+            ))
+
     for sha, parent_text, commit_date, subject in records:
         parents = parent_text.split()
         paths = _changed_paths(repo, sha, parents)
@@ -670,6 +775,10 @@ def tier2_findings(
         if len(parents) > 1:
             findings = _not_made_by_merged_sides(repo, store, sha, parents, paths, anchors,
                                                  findings, audited)
+        if sha in repeats:
+            findings.append((
+                "BLOCKER", "migrate direction repeat", str(store), repeats[sha],
+            ))
         for severity, kind, path, message in findings:
             if waivable and _is_waived(sha, commit_date, kind, waivers):
                 waived.append(sha[:8])
@@ -687,7 +796,7 @@ def tier2_findings(
     return out
 
 
-_OPERATIONS = ("resolve", "snooze", "alias", "config-major", "config", "drop", "waiver")
+_OPERATIONS = ("resolve", "snooze", "alias", "config-major", "config", "drop", "waiver", "migrate")
 
 # A committed link chain longer than this is not followed further; the file
 # system refuses far shorter chains (ELOOP), so the loader reads nothing there.
@@ -726,14 +835,21 @@ def _anchor_uids(groups: dict[str, list]) -> set[str]:
     return anchors
 
 
+_MIGRATE_ARGUMENTS = ("2.0", "1.x")
+
+
 def _commit_operation(subject: str) -> tuple[Optional[str], str]:
     """Return (operation, argument) for a `memforge: <operation> <argument>`
     subject, or (None, "") for any other subject. `config-major` counts as
-    `config`: both are config commits (SPEC.md §"Config file")."""
+    `config`: both are config commits (SPEC.md §"Config file").
+    `migrate` counts only for the arguments `2.0` and `1.x`; any other
+    argument is no prefix."""
     for op in _OPERATIONS:
         prefix = f"memforge: {op}"
         if subject == prefix or subject.startswith(prefix + " "):
             rest = subject[len(prefix):].split()
+            if op == "migrate" and (not rest or rest[0] not in _MIGRATE_ARGUMENTS):
+                return None, ""
             return ("config" if op == "config-major" else op), (rest[0] if rest else "")
     return None, ""
 
@@ -778,12 +894,13 @@ def _changed_paths(repo: _Repo, sha: str, parents: list[str]) -> Optional[list[s
     return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p.strip()]
 
 
-def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
-    """Parsed frontmatter of `path` at `rev`, or None when it is absent there
-    (or `rev` is None: the parent of a root commit).
+def _raw_frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
+    """Raw parsed frontmatter of `path` at `rev`, or None when it is absent
+    there (or `rev` is None: the parent of a root commit).
 
-    A file whose frontmatter does not decode or parse yields {}: it carries no
-    authority fields, so a member that loses them reads as changed, not clean.
+    A file whose frontmatter does not decode yields {}. The raw form, in
+    either naming, is what the migrate value comparison reads:
+    `values_equal_by_meaning` takes either form itself.
     """
     if rev is None:
         return None
@@ -795,6 +912,23 @@ def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict
     except UnicodeDecodeError:
         return {}
     return parse(text)[0]
+
+
+def _frontmatter_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[dict[str, Any]]:
+    """Parsed frontmatter of `path` at `rev`, or None when it is absent there
+    (or `rev` is None: the parent of a root commit).
+
+    A file whose frontmatter does not decode or parse yields {}: it carries no
+    authority fields, so a member that loses them reads as changed, not clean.
+    A 2.0-form file is read as its 1.0-named view, so authority is compared
+    by meaning in either form.
+    """
+    raw = _raw_frontmatter_at(repo, rev, path)
+    if raw is None:
+        return None
+    if not raw:
+        return {}
+    return dict(memory_view(raw).fm)
 
 
 def _tree(repo: _Repo, rev: str) -> Optional[dict[str, tuple[bytes, str]]]:
@@ -962,9 +1096,10 @@ def _alias_changed(
 
 
 def _in_archive(store: PurePosixPath, path: str) -> bool:
-    """True for a path under an `archive/` folder of the store, which the live
+    """True for a path under an `archive/` or `.archive/` folder of the store, which the live
     set (`collect_state`) leaves out."""
-    return "archive" in PurePosixPath(path).relative_to(store).parts
+    parts = PurePosixPath(path).relative_to(store).parts
+    return "archive" in parts or ".archive" in parts
 
 
 _AUTHORITY_MESSAGE = "without `memforge: resolve` prefix for its decision_topic"
@@ -1020,7 +1155,10 @@ def _memory_kinds(
         and not _in_archive(store, origin)
         and before is not None
         and before.get("decision_topic")
-        and before.get("status") not in EXIT_STATUSES
+        and not (
+            isinstance(before.get("status"), str)
+            and before["status"] in EXIT_STATUSES
+        )
     ):
         out.append((
             "BLOCKER", "group member deletion",
@@ -1033,6 +1171,249 @@ def _memory_kinds(
             "`memforge: alias <topic>` commit for its decision_topic",
         ))
     return out
+
+
+_MIGRATE_CONFIG_LITERAL = (".memforge", "config.yaml")
+
+
+def _config_by_meaning(text: Optional[str]) -> Optional[dict[str, Any]]:
+    """The config mapping without the two keys a migrate commit may change
+    (`spec_version` and `migrate.auto`), so two configs that differ only there
+    compare equal. Absent or empty text is an empty mapping; text that does not
+    parse to a mapping is None, which never compares equal (fail closed)."""
+    if text is None:
+        return {}
+    try:
+        data = yaml.safe_load(text)
+    except Exception:
+        return None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        return None
+    rest = {k: v for k, v in data.items() if k not in ("spec_version", "migrate")}
+    if "migrate" in data:
+        migrate = data["migrate"]
+        if isinstance(migrate, dict):
+            others = {k: v for k, v in migrate.items() if k != "auto"}
+            if others:
+                rest["migrate"] = others
+        else:
+            rest["migrate"] = migrate
+    return rest
+
+
+def _same_config(a: Any, b: Any) -> bool:
+    """Equality that also requires equal types, so `1` and `true` differ."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_config(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_config(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _migrate_config_ok(
+    repo: _Repo, store: PurePosixPath, parent: Optional[str], sha: str, path: str
+) -> bool:
+    """True when `path` is the store's own config file, reached through no
+    link before or after the commit, and its content differs between `parent`
+    and `sha` only in `spec_version` and `migrate.auto`. The file must
+    exist after the commit; it may be absent before it. A file that is
+    listed but cannot be read is not absent."""
+    literal = str(store.joinpath(*_MIGRATE_CONFIG_LITERAL))
+    if path != literal:
+        return False
+    texts: list[Optional[str]] = []
+    for rev in (parent, sha):
+        if rev is None:
+            texts.append(None)
+            continue
+        passed, final = _opened_path(repo, rev, literal)
+        if passed or final != literal:
+            return False
+        tree = _tree(repo, rev)
+        if tree is None:
+            return False
+        if literal not in tree:
+            if rev == sha:
+                return False
+            texts.append(None)
+            continue
+        proc = repo.run("cat-file", "blob", f"{rev}:{literal}")
+        if proc.returncode != 0:
+            return False
+        try:
+            texts.append(proc.stdout.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+    before, after = _config_by_meaning(texts[0]), _config_by_meaning(texts[1])
+    return before is not None and after is not None and _same_config(before, after)
+
+
+def _archive_folded(path: str) -> tuple[str, ...]:
+    """Path parts with every archive folder spelling read as `archive`, so a
+    move between `archive/` and `.archive/` pairs by the folded path."""
+    return tuple(
+        "archive" if part in ("archive", ".archive") else part
+        for part in PurePosixPath(path).parts
+    )
+
+
+def _is_memory(before: Any) -> bool:
+    """True for a 1.0-named memory view: a mapping holding `name` and `type`.
+    Generated files and notes do not carry both, so they are not memories."""
+    return isinstance(before, dict) and "name" in before and "type" in before
+
+
+def _migrate_values_equal(raw_before: Any, raw_after: Any) -> bool:
+    """True when two RAW frontmatter mappings hold MemForge values equal by
+    meaning and at identical types (`1` and `true` differ). Anything that
+    cannot be read or parsed counts as not equal, so a migrate commit that
+    leaves a memory unreadable is a change, not a silence."""
+    if not isinstance(raw_before, dict) or not isinstance(raw_after, dict):
+        return False
+    try:
+        if not values_equal_by_meaning(raw_before, raw_after):
+            return False
+        before, after = read_memory(raw_before), read_memory(raw_after)
+        return (
+            _same_config(before.values, after.values)
+            and _same_config(before.sensitivity, after.sensitivity)
+            and _same_config(before.access, after.access)
+        )
+    except Exception:
+        return False
+
+
+def _migrate_findings(
+    repo: _Repo,
+    store: PurePosixPath,
+    parent: Optional[str],
+    sha: str,
+    paths: list[str],
+    sides: dict[str, list[Optional[dict[str, Any]]]],
+    origin: dict[str, str],
+) -> list[tuple[str, str, str, str]]:
+    """(severity, kind, path, message) for the migrate-prefix rules on one
+    commit (SPEC.md §"Commit prefixes"): a migrate commit may move memories
+    between archive spellings, but may not delete a memory and must keep
+    every memory's MemForge values equal, compared by meaning."""
+    # Work on copies: the fallback pairing below extends what the uid pairing
+    # in `_memory_sides` built, and the caller's `sides` must stay as it was.
+    local = {p: list(side) for p, side in sides.items()}
+    moved_from = dict(origin)
+    added = [
+        p for p, (before, after) in local.items()
+        if before is None and after is not None and p not in moved_from
+    ]
+    # A uid-less memory that vanished counts as moved when exactly one added
+    # path has the same file name at the same archive-folded path; otherwise
+    # it is a deletion. A paired path is compared against the old content.
+    taken: set[str] = set()
+    for p, (before, after) in local.items():
+        if after is not None or not _is_memory(before) or p in moved_from.values():
+            continue
+        folded = _archive_folded(p)
+        matches = [
+            q for q in added
+            if q not in taken
+            and PurePosixPath(q).name == PurePosixPath(p).name
+            and _archive_folded(q) == folded
+        ]
+        if len(matches) == 1:
+            q = matches[0]
+            taken.add(q)
+            moved_from[q] = p
+            local[q][0] = local[p][0]
+    out: list[tuple[str, str, str, str]] = []
+    for p in paths:
+        if p not in local:
+            continue
+        before, after = local[p]
+        if not _is_memory(before):
+            continue
+        if after is None:
+            if p not in moved_from.values():
+                out.append((
+                    "BLOCKER", "migrate memory deletion", p,
+                    "(a migrate commit may not delete a memory)",
+                ))
+            continue
+        old = moved_from.get(p, p)
+        raw_before = _raw_frontmatter_at(repo, parent, old)
+        raw_after = _raw_frontmatter_at(repo, sha, p)
+        # An after side of {} is an unparseable result: the memory's values
+        # cannot be shown equal, so it is a change.
+        if after == {} or not _migrate_values_equal(raw_before, raw_after):
+            out.append((
+                "BLOCKER", "migrate value change", p,
+                "(a migrate commit must keep every memory's values equal by meaning)",
+            ))
+    return out
+
+
+def _git_iso_date(text: str) -> datetime:
+    """`datetime.fromisoformat` the way Python 3.11+ does: git prints a `Z`
+    for a UTC offset (e.g. `2001-02-03T04:05:06Z`), which 3.10 rejects."""
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def _migrate_direction_repeats(repo: _Repo, store: PurePosixPath) -> tuple[dict[str, str], Optional[str]]:
+    """(repeats, problem) over the WHOLE history of the store: `repeats` maps
+    a migrate commit's sha to its message when it repeats the direction of
+    the previous migrate commit inside the alternation window (thirty days
+    since the previous migrate commit, ninety at most since the first of the
+    window; the window restarts at each commit that falls outside it),
+    per SPEC.md §"Commit prefixes". `problem` is set only when git cannot be
+    read, in which case the window was not evaluated."""
+    args = [
+        "log", "-z", "--reverse", "--topo-order", "--full-history",
+        "--grep=^memforge: migrate", "--pretty=format:%H%x00%cI%x00%s",
+    ]
+    if str(store) != ".":
+        args += ["--", str(store)]
+    proc = repo.run(*args)
+    if proc.returncode != 0:
+        return {}, "`git log` over the store failed"
+    fields = proc.stdout.decode("utf-8", "replace").split("\0") if proc.stdout else []
+    if len(fields) % 3:
+        return {}, "`git log` printed a record that is not three fields"
+    migrate: list[tuple[datetime, str, str]] = []
+    for i in range(0, len(fields), 3):
+        sha, commit_date, subject = fields[i:i + 3]
+        op, arg = _commit_operation(subject)
+        if op != "migrate":
+            continue
+        try:
+            date = _git_iso_date(commit_date)
+        except ValueError:
+            return {}, f"commit {sha[:8]} printed a date that does not parse"
+        migrate.append((date, sha, arg))
+    migrate.sort(key=lambda item: item[0])
+    repeats: dict[str, str] = {}
+    first: Optional[datetime] = None
+    prev: Optional[tuple[datetime, str]] = None
+    for date, sha, arg in migrate:
+        inside = (
+            prev is not None
+            and date - prev[0] <= timedelta(days=30)
+            and first is not None
+            and date - first <= timedelta(days=90)
+        )
+        if inside:
+            if arg == prev[1]:
+                repeats[sha] = (
+                    f"(a second `migrate {arg}` inside the alternation window; "
+                    "migrate commits must alternate direction)"
+                )
+        else:
+            first = date
+        prev = (date, arg)
+    return repeats, None
 
 
 def _commit_findings(
@@ -1058,6 +1439,8 @@ def _commit_findings(
     waiver = str(store / _WAIVER_FILE)
     scope = f"(not a `{arg}` group member or its snooze file)"
     out: list[tuple[str, str, str, str]] = []
+    if op == "migrate":
+        out.extend(_migrate_findings(repo, store, parent, sha, paths, sides, origin))
     for p in paths:
         key = p.casefold()
         own_snooze = key in own_snoozes
@@ -1066,7 +1449,11 @@ def _commit_findings(
                 "BLOCKER", "waiver edit", p,
                 "outside a `memforge: waiver` commit that touches only the waiver file",
             ))
-        if key in gated.configs and (op != "config" or len(paths) > 1):
+        if (
+            key in gated.configs
+            and (op != "config" or len(paths) > 1)
+            and not (op == "migrate" and _migrate_config_ok(repo, store, parent, sha, p))
+        ):
             out.append((
                 "BLOCKER", "config edit", p,
                 "outside a `memforge: config` commit that touches only the config file",
@@ -1209,7 +1596,7 @@ def run_concurrency_audit(
     Caller folds these into its own audit report.
     """
     groups, by_uid = collect_state(target)
-    findings: list[Finding] = list(tier1_findings(target, groups, by_uid))
+    findings: list[Finding] = list(tier1_findings(target, groups, by_uid, collect_archived_uids(target)))
     if not skip_tier2:
         findings.extend(tier2_findings(target, audit_window_days=audit_window_days))
 

@@ -36,6 +36,7 @@ from memforge.discovery import (
     walk_md_files,
     write_text_inside,
 )
+from memforge.store_version import refuse_writes
 
 
 # Distinct nonzero exit so automated callers can tell "promote succeeded but
@@ -192,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     if not os.path.isdir(target):
         print(f"error: target directory missing: {visible(target)}", file=sys.stderr)
         return 2
+    if not args.dry_run:
+        rc = refuse_writes([source, target], "memory-promote")
+        if rc is not None:
+            return rc
 
     src_file = source / filename
     tgt_file = target / filename

@@ -39,6 +39,7 @@ from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import access_error, read_text_no_follow, write_text_inside
+from memforge.store_version import refuse_writes
 
 
 BEGIN_MARK = "# memforge:competing-claims:begin"
@@ -183,6 +184,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         roots = [Path(p).expanduser().resolve() for p in args.memory_root]
     else:
         roots = _default_paths()
+
+    if not args.dry_run:
+        rc = refuse_writes(roots, "memforge-migrate-claim-block")
+        if rc is not None:
+            return rc
 
     total = 0
     files_touched = 0

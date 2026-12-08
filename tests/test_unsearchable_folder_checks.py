@@ -101,7 +101,7 @@ CASES = [
     (".", 0o444, "rollup", ["--path", R, "undo", "--slug", "sub", "--dry-run"], None),
     (".", 0o000, "audit_log", ["verify", "--path", R], "cannot check"),
     (".", 0o000, "audit_log", ["tail", "--path", R], "cannot check"),
-    (".", 0o000, "audit_log", ["append", "--path", R, "--op", "write"], "cannot check"),
+    (".", 0o000, "audit_log", ["append", "--path", R, "--op", "write"], "cannot read the store's config"),
     (".", 0o444, "audit_log", ["verify", "--path", R], "cannot check"),
     (HISTORY, 0o444, "rollup", ["--path", R, "list"], "cannot read rollup history"),
     (HISTORY, 0o444, "rollup", ["--path", R, "undo", "--slug", "sub", "--dry-run"],

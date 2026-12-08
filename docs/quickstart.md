@@ -97,8 +97,9 @@ You will see "now run `git add` + `git commit -m 'memforge: ...'`" instructions 
 
 - `memforge: resolve <decision_topic>` - the only commit that may transition memories to `status: superseded` for that topic.
 - `memforge: snooze <decision_topic>` / `memforge: config` / `memforge: alias <topic>` / `memforge: waiver` - each scoped to its own file.
+- `memforge: migrate 2.0` / `memforge: migrate 1.x` - the commit a move between 1.x and 2.0 leaves. It may change `spec_version` and `migrate.auto` in `.memforge/config.yaml` and nothing else in that file, together with memory files or without them.
 
-What `memory-audit` checks of this, over the last 30 days of commits: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. The commit-msg hook below catches a wrong prefix before the commit lands.
+What `memory-audit` checks of this, over the last 30 days of commits: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit or a `memforge: migrate 2.0` or `memforge: migrate 1.x` commit that changes only `spec_version` and `migrate.auto` there, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. The commit-msg hook below catches a wrong prefix before the commit lands.
 
 Always use the prefix the CLI suggests.
 
@@ -119,7 +120,7 @@ chmod +x .git/hooks/commit-msg
 
 Read the hook in that file before you install it; this page does not keep a copy, so what you read is what runs. For each commit it reads the first line of the message and the staged file names, and rejects the commit (exit 1, staged changes kept) when:
 
-- `.memforge/config.yaml` is staged and the message does not start `memforge: config`;
+- `.memforge/config.yaml` is staged and the message neither starts `memforge: config` nor is `memforge: migrate 2.0` or `memforge: migrate 1.x` (words may follow either migrate subject after a space);
 - `.memforge/audit-waivers.yaml` is staged and the message is neither `memforge: waiver` nor starts with `memforge: waiver` and a space, or other files are staged with it;
 - a `.memforge/snoozes/<topic>.yaml` file is staged and the message does not start with `memforge: snooze` and a space.
 

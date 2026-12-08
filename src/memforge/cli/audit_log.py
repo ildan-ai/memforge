@@ -48,6 +48,7 @@ from typing import Any, Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import access_error
+from memforge.store_version import refuse_writes
 
 
 LOG_FILENAME = ".memforge-audit-log.jsonl"
@@ -541,6 +542,9 @@ def cmd_append(args) -> int:
     if not os.path.exists(folder) and access_error(folder) is None:
         sys.stderr.write(f"error: folder not found: {folder}\n")
         return 2
+    rc = refuse_writes([folder], "memory-audit-log append")
+    if rc is not None:
+        return rc
     file_path = Path(args.file).resolve() if args.file else None
 
     before = args.before_sha256

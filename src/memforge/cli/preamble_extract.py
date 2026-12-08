@@ -37,6 +37,7 @@ from memforge.discovery import (
     read_text_no_follow,
     write_text_inside,
 )
+from memforge.store_version import refuse_writes
 
 
 H1_RE = re.compile(r"^#\s+(.+?)\s*$")
@@ -219,6 +220,11 @@ def main() -> int:
     if not folders:
         sys.stderr.write("error: no folders specified and no defaults found\n")
         return 2
+
+    if args.apply:
+        rc = refuse_writes(folders, "memory-preamble-extract --apply")
+        if rc is not None:
+            return rc
 
     if args.apply:
         print("=== APPLY MODE: _memforge.yaml will be written ===")

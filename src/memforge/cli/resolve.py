@@ -52,6 +52,7 @@ from memforge.cli._concurrency_audit import (
     LIVE_STATUSES,
     REPLACES_CARDINALITY_CAP,
 )
+from memforge.store_version import refuse_writes
 
 # LIVE_STATUSES is imported from the concurrency-audit module so the live/exit
 # status partition has a single source of truth. The prior local
@@ -501,6 +502,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"nothing to resolve. uid={members[0][1].get('uid')}"
         )
         return 0
+
+    if not args.dry_run:
+        rc = refuse_writes([root], "memforge-resolve")
+        if rc is not None:
+            return rc
 
     if args.winner_uid:
         winner_idx = _choose_winner_uid(members, args.winner_uid)

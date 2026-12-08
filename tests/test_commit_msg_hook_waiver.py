@@ -86,3 +86,51 @@ def test_waiver_with_a_second_file_named_by_a_newline_is_rejected(waiver_only):
     result = _hook(waiver_only, "memforge: waiver")
     assert result.returncode == 1
     assert "other files" in result.stderr
+
+
+def _stage_config(repo: Path) -> None:
+    (repo / ".memforge").mkdir()
+    (repo / ".memforge" / "config.yaml").write_text('spec_version: "2.0.0"\n', encoding="utf-8")
+    _git(repo, "add", "-A")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "memforge: config",
+        "memforge: migrate 2.0",
+        "memforge: migrate 1.x",
+        "memforge: migrate 2.0 move the store to 2.0",
+        "memforge: migrate 1.x back to 1.x",
+    ],
+)
+def test_a_config_commit_with_an_accepted_prefix_passes(repo, message):
+    _stage_config(repo)
+    assert _hook(repo, message).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "add config",
+        "memforge: migrate",
+        "memforge: migrate 2.00",
+        "memforge: migrate 3.0",
+        "memforge: migrate 2.0.0",
+        "memforge: migrated 2.0",
+        "migrate 2.0",
+        "Memforge: migrate 2.0",
+    ],
+)
+def test_a_config_commit_with_any_other_subject_is_rejected(repo, message):
+    _stage_config(repo)
+    result = _hook(repo, message)
+    assert result.returncode == 1
+    assert ".memforge/config.yaml" in result.stderr
+    assert "memforge: migrate 2.0" in result.stderr
+
+
+def test_a_migrate_subject_does_not_open_the_waiver_rule(waiver_only):
+    result = _hook(waiver_only, "memforge: migrate 2.0")
+    assert result.returncode == 1
+    assert "audit-waivers.yaml" in result.stderr
