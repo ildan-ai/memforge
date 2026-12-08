@@ -109,7 +109,7 @@ def test_summary_has_counts_and_names_nothing(git_lab):
     assert text == (
         "memforge migrate 2.0\n"
         "memory files rewritten: 2\n"
-        "index files written: 1\n"
+        "index files written: 2\n"
         "config updated: 1\n"
         "archive files moved: 1\n"
         "link text changes: 1\n"
