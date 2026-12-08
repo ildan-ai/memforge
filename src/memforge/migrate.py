@@ -16,6 +16,10 @@ list) migrates only by hand.
   :mod:`memforge.bundle_verify` and :mod:`memforge.bundle_commit`.  The build
   works in a separate worktree and never touches the folder's working tree;
   a failed check leaves the folder unchanged.
+- Between the build and the verify step, ``_regenerate_memory_md`` runs the
+  2.0 index generator on the built folder, so MEMORY.md and every index.md
+  in the migration commit are what the generator writes and the verify step
+  checks them.
 - ``swap`` fast-forwards the folder's branch to the migration commit while
   holding the folder's write lock, and keeps the paths a program wrote after
   the merge updated them as newer working-tree changes.
@@ -28,8 +32,10 @@ list) migrates only by hand.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
+import io
 import json
 import os
 import posixpath
@@ -52,9 +58,10 @@ from memforge.bundle_build import (
     build,
 )
 from memforge.bundle_migrate import FolderFormatError, folder_format
-from memforge.bundle_preflight import PreflightError, preflight
+from memforge.bundle_preflight import PreflightError, audit_blockers_1x, preflight
 from memforge.bundle_verify import verify_and_commit
 from memforge.bundle_store import _repo_toplevel, write_lock
+from memforge.cli._config import load_config
 from memforge.discovery import read_text_no_follow, write_text_inside
 from memforge.frontmatter import MAX_FRONTMATTER_BYTES, load_bounded, parse
 
@@ -659,7 +666,7 @@ def _link_hunks(git: str, built: BuiltTree) -> dict[str, list[dict]]:
     for p in built.written:
         if not p.casefold().endswith(".md"):
             continue
-        if posixpath.basename(p) == "index.md":
+        if posixpath.basename(p) in ("index.md", "MEMORY.md"):
             continue
         if any(part.startswith(".") for part in p.split("/")):
             continue
@@ -709,7 +716,7 @@ def _summary_text(built: BuiltTree, hunks: dict[str, list[dict]]) -> str:
     for p in built.written:
         if not p.casefold().endswith(".md"):
             continue
-        if posixpath.basename(p) == "index.md":
+        if posixpath.basename(p) in ("index.md", "MEMORY.md"):
             indexes += 1
         elif not p.startswith(".memforge/"):
             rewritten += 1
@@ -784,6 +791,98 @@ def record(
 # ---------------------------------------------------------------------------
 
 
+def _built_changes(git: str, built: BuiltTree) -> list[str]:
+    """Folder-relative POSIX paths changed in the build worktree since the build
+    staged it: tracked files that differ from the index (changed or removed) and
+    new untracked files.  Anything under ``.memforge/`` is bookkeeping (the write
+    lock the generator takes) and is skipped."""
+    prefix = "" if built.rel == "." else built.rel + "/"
+    raw = _read_git(git, built.worktree, "diff", "--name-only", "-z")
+    raw += "\0" + _read_git(
+        git, built.worktree, "ls-files", "--others", "--exclude-standard", "-z"
+    )
+    found: set[str] = set()
+    for path in raw.split("\0"):
+        if not path or not path.startswith(prefix):
+            continue
+        rel = path[len(prefix):]
+        if rel.startswith(".memforge/"):
+            continue
+        found.add(rel)
+    return sorted(found)
+
+
+def _regenerate_memory_md(
+    git: str, built: BuiltTree
+) -> tuple[BuiltTree | None, str]:
+    """Write MEMORY.md in the build with the 2.0 generator, so the migration
+    commit lists exactly what the index ceiling lets through (SPEC "Index
+    ceiling"; the guide promises MEMORY.md and index.md leave out the same
+    memories).  The generator also rebuilds every index.md, so the two files
+    cannot disagree.
+
+    Returns ``(built, "")`` with the generator's changed paths added to
+    ``written`` and staged, or ``(None, detail)`` when the generator or the
+    audit of its output fails.  A stale MEMORY.md is the exposure this step
+    closes, so a failure stops the migration and the folder stays 1.x.  A
+    MEMORY.md edited by hand is replaced like any generated one; the text
+    stays in the commit the pre-migration tag marks.  A MEMORY.md that git
+    would not commit fails the step.
+    """
+    # Imported here: the generator's module is a call site of the automatic
+    # migration in this module, so a top-level import would be circular.
+    from memforge.cli import index_gen
+
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = index_gen.process(built.folder, "write")
+    except Exception as exc:
+        return None, type(exc).__name__
+    # The generator's write lock leaves its file behind.  Staging the folder
+    # again would commit it, so a lock file that cannot be removed stops the step.
+    lock = os.path.join(built.folder, ".memforge", "write.lock")
+    if os.path.isfile(lock):
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+    if os.path.lexists(lock):
+        return None, "write_lock_left"
+    if rc != 0:
+        first = next((ln for ln in err.getvalue().splitlines() if ln.strip()), "")
+        return None, first[:200]
+    changed = _built_changes(git, built)
+    # Stage the whole folder again, as the build did: with core.autocrlf a file
+    # the generator rewrote with other line ends reads as modified to git until
+    # it is staged again, and the commit step refuses an unstaged path.
+    _git(git, built.worktree, "add", "-A", "--", "." if built.rel == "." else built.rel)
+    if changed:
+        built = dataclasses.replace(
+            built, written=tuple(sorted(set(built.written) | set(changed)))
+        )
+    # The commit must carry MEMORY.md: a file git ignores would be written
+    # here and never committed, leaving the folder's own copy stale.
+    try:
+        _git(
+            git,
+            built.worktree,
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            "MEMORY.md" if built.rel == "." else built.rel + "/MEMORY.md",
+        )
+    except BuildError:
+        return None, "memory_md_not_committed"
+    # The verify step's audit covers the OKF invariants only.  The full audit
+    # checks that MEMORY.md points at every memory within the ceiling and that
+    # every pointer resolves; the detail names no memory.
+    if audit_blockers_1x(built.folder, load_config(built.folder)):
+        return None, "audit_blocker"
+    return built, ""
+
+
 MIGRATED_NOTICE = "memforge: store migrated to MemForge 2.0 (undo: memforge migrate --revert)"
 
 
@@ -845,41 +944,48 @@ def migrate(
     outcome: Outcome | None = None
     try:
         with build(folder) as built:
-            result = verify_and_commit(built)
-            if result.commit is None:
-                # Sorted unique codes, at most five: the notice stays one
-                # line and the full list is in the failure records.
-                codes = sorted({f.code for f in result.failures})
+            regenerated, problem = _regenerate_memory_md(git, built)
+            if regenerated is None:
                 outcome = Outcome(
-                    False,
-                    "verify_failed",
-                    ", ".join(codes[:5]),
-                    attempted=True,
+                    False, "memory_md_failed", problem, attempted=True
                 )
             else:
-                hunks = _link_hunks(git, built)
-                sw = swap(built, result.commit, folder, git)
-                if not sw.ok:
+                built = regenerated
+                result = verify_and_commit(built)
+                if result.commit is None:
+                    # Sorted unique codes, at most five: the notice stays one
+                    # line and the full list is in the failure records.
+                    codes = sorted({f.code for f in result.failures})
                     outcome = Outcome(
                         False,
-                        sw.code,
-                        sw.detail,
-                        commit=result.commit,
+                        "verify_failed",
+                        ", ".join(codes[:5]),
                         attempted=True,
                     )
                 else:
-                    warnings = record(git, built, folder, hunks)
-                    if sw.code:
-                        warnings = warnings + (sw.code,)
-                    outcome = Outcome(
-                        True,
-                        "",
-                        "",
-                        commit=result.commit,
-                        kept_newer=sw.kept_newer,
-                        warnings=warnings,
-                        attempted=True,
-                    )
+                    hunks = _link_hunks(git, built)
+                    sw = swap(built, result.commit, folder, git)
+                    if not sw.ok:
+                        outcome = Outcome(
+                            False,
+                            sw.code,
+                            sw.detail,
+                            commit=result.commit,
+                            attempted=True,
+                        )
+                    else:
+                        warnings = record(git, built, folder, hunks)
+                        if sw.code:
+                            warnings = warnings + (sw.code,)
+                        outcome = Outcome(
+                            True,
+                            "",
+                            "",
+                            commit=result.commit,
+                            kept_newer=sw.kept_newer,
+                            warnings=warnings,
+                            attempted=True,
+                        )
     except BuildRefused as exc:
         # Refused before anything was created, so no build was attempted.
         return Outcome(False, exc.code, str(exc)[:200], attempted=False)
