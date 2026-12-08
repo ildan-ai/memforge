@@ -32,7 +32,7 @@ Aider adapter for MemForge. Surfaces a memory folder via Aider's `--read` flag (
 
 - **Auto-load**: aider's `--read` inlines the file's content as session-start context. Re-read on every turn (no staleness).
 - **Inline editing**: if you `/add` a memory file in aider, aider can edit it like any source file. Aider's auto-commit cycle then versions the change.
-- **All MemForge tools**: `memory-audit-deep`, `memory-rollup`, `memory-query`, `memory-cluster-suggest`, `memory-dlp-scan`, `memory-audit-log`, `memory-frontmatter-backfill`, `memory-preamble-extract` all work unchanged.
+- **All MemForge tools**: `memory-audit-deep`, `memory-rollup`, `memory-query`, `memory-cluster-suggest`, `memory-dlp-scan`, `memory-audit-log`, `memory-frontmatter-backfill`, `memory-preamble-extract` work unchanged on both store forms, except `memory-rollup`, `memory-frontmatter-backfill --apply` and `memory-audit --add-defaults`, which refuse a 2.0 store and change nothing.
 - **Multi-folder**: pass `--read` multiple times for per-cwd + global memory.
 
 ## What does NOT work (vs Claude Code adapter)
