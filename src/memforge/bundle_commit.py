@@ -1,5 +1,5 @@
 """Commit the 2.0 bundle as a migration commit (SPEC.md section "Migration
-operation (v2.0.0+, pending release)", step 3 "Verify" commit sentence).
+operation (v2.0.0+)", step 3 "Verify" commit sentence).
 
 The commit object is NOT given a ref: the swap step owns that.
 

@@ -93,7 +93,7 @@ The body of a memory file may contain content matching the `sensitivity` label; 
 
 Tools that ship descriptions to external services (e.g., `memory-dedup`) default to redacting descriptions and to refusing cloud dispatchers; operators must explicitly opt-in to either. See `tools/memory-dedup --help`.
 
-## OKF bundle profile (v2.0.0+, pending release)
+## OKF bundle profile (v2.0.0+)
 
 ### Purpose
 
@@ -150,7 +150,7 @@ A conforming reader MUST accept both a 1.0-form file and a 2.0-form file. When a
 
 ### Writer rules (normative)
 
-1. **Canonical form.** In a 2.0 folder, after every write, a conforming writer MUST leave the file in canonical form. (In a 1.x folder, it writes 1.0 form: §"Migration operation (v2.0.0+, pending release)".) Canonical form means:
+1. **Canonical form.** In a 2.0 folder, after every write, a conforming writer MUST leave the file in canonical form. (In a 1.x folder, it writes 1.0 form: §"Migration operation (v2.0.0+)".) Canonical form means:
    - MemForge keys prefixed;
    - `sensitivity` written in both forms, with an absent label written explicitly as `internal`;
    - `access`, when present, written in both forms;
@@ -168,7 +168,7 @@ A conforming reader MUST accept both a 1.0-form file and a 2.0-form file. When a
    - `x-memforge-updated` is set to the write date, not restored.
    - A key is removed on purpose by setting its prefixed form to `null`. This MUST NOT remove `sensitivity`, `access`, a required key, or a lifecycle key.
    - A write that changes `x-memforge-name` is a new memory: it gets a new uid and inherits only `sensitivity` and `access`.
-4. **Write lock.** Every MemForge write MUST hold the folder's write lock, an operating-system file lock on `.memforge/write.lock`. Writers outside MemForge can't be locked; the migration handles them (§"Migration operation (v2.0.0+, pending release)").
+4. **Write lock.** Every MemForge write MUST hold the folder's write lock, an operating-system file lock on `.memforge/write.lock`. Writers outside MemForge can't be locked; the migration handles them (§"Migration operation (v2.0.0+)").
 5. **Recompute for the whole group.** The competing-claim `draft` projection is recomputed for every member of a decision topic whenever any member is written or resolved, or a snooze starts or ends.
    - A decision topic with an unresolved competing claim projects `draft` whether or not it is snoozed.
    - A snooze commit MAY include the projection updates for the members of its topic. This amends the snooze commit scope rule, which otherwise allows only the snooze record.
@@ -191,7 +191,7 @@ A conforming reader MUST accept both a 1.0-form file and a 2.0-form file. When a
 
 A MemForge folder is local data. It may hold memories labeled `restricted` and `privileged`, and OKF consumers do not honor MemForge labels.
 
-A MemForge folder MUST NOT be supplied to a consumer that transmits it beyond the operator's own machine and tools. Examples are a catalog upload, a public directory or a synchronization service. Sharing uses §"Export operation (v2.0.0+, pending release)".
+A MemForge folder MUST NOT be supplied to a consumer that transmits it beyond the operator's own machine and tools. Examples are a catalog upload, a public directory or a synchronization service. Sharing uses §"Export operation (v2.0.0+)".
 
 This is a statement of intended use, not a control. MemForge cannot prevent a program the operator runs from reading the folder.
 
@@ -283,7 +283,7 @@ Sensitivity is metadata, not access control. Adapters MAY honor it (for example 
 
 Sensitivity is the memory author's declaration at the time of writing. Tooling MAY suggest upgrades but MUST NOT downgrade automatically.
 
-**Bare mirror (v2.0.0+, pending release).** `sensitivity` and `access` are written both bare and prefixed (§"OKF bundle profile (v2.0.0+, pending release)"). Audit reports BLOCKER `label_mirror_mismatch` when one form of `sensitivity` is missing, or when the two forms of either key disagree. `access` may be absent in both forms; one form present without the other is a mismatch.
+**Bare mirror (v2.0.0+).** `sensitivity` and `access` are written both bare and prefixed (§"OKF bundle profile (v2.0.0+)"). Audit reports BLOCKER `label_mirror_mismatch` when one form of `sensitivity` is missing, or when the two forms of either key disagree. `access` may be absent in both forms; one form present without the other is a mismatch.
 
 ### Sensitivity enforcement (v0.4.0+)
 
@@ -390,7 +390,7 @@ Section headers (`##`, `###`) MAY group pointers by theme. An introductory parag
 
 **Operator text in a generated file.** A generator that copies text it does not control into a generated file (the preamble of a generated `MEMORY.md`, the body of a pinned memory placed in an `AGENTS.md`) SHOULD copy it as literal text: inside a backtick code fence one backtick longer than the longest run of backticks in the text, and at least three. No line of the text can close a fence that long, so nothing in it (a heading, a fence of its own, an HTML block, a comment) reaches the generated text around it, and no body heading is moved or rewritten. The reference generators (`memory-index-gen`, `agents-md-gen`) do this. A tool that reads such a preamble back (`memory-preamble-extract`) takes a block that is one such fence from its first line to its last as the preamble, without the fence lines, and does not end the preamble at a heading or bullet inside the fence. A generator still refuses text that carries a marker only the generator writes (the generated header, the competing-claims block), because line-based readers do not track fences.
 
-**Index ceiling (v2.0.0+, pending release).** The index generator applies a sensitivity ceiling to `MEMORY.md` pointers and `index.md` listings.
+**Index ceiling (v2.0.0+).** The index generator applies a sensitivity ceiling to `MEMORY.md` pointers and `index.md` listings.
 
 - The default is `internal`, configurable as `index.sensitivity_max`. A value above `internal` raises audit WARN `index_ceiling_raised`.
 - `--viewer-tier` keeps filtering on `access` labels, as in 1.0.
@@ -602,7 +602,7 @@ audit:
 
 **Validation rules (HEAD-pure).** `audit.audit_window_days` MUST be ≥ 30 (BLOCKER if lower; the audit refuses to run on a sub-floor config). `audit.snooze_horizon_days` MUST be in `[1, 90]` (MAJOR if out of range). `audit.stale_collision_days` MUST be in `[1, 30]` (MAJOR). `audit.snooze_cap_per_author` MUST be in `[1, 100]` (MAJOR). `audit.decision_bearing_tags` MUST be a list of strings.
 
-**Keys added in 2.0.0 (pending release):**
+**Keys added in 2.0.0:**
 
 ```yaml
 spec_version: "2.0.0"        # the folder's format; set by the migration operation
@@ -673,8 +673,8 @@ Canonical serialization rules (mandatory for byte-match CI):
 
 **Tier 2 (commit-log) BLOCKERs**: status transition to `superseded` outside resolve commit; `superseded_by:` written outside resolve commit; `decision_topic` mutation on existing memory outside resolve commit; memory deletion of group member outside resolve commit (a live member moved into `archive/` counts as deleted; a `superseded`, `dropped` or `archived` one does not); resolve-commit scope violation; config edit outside `memforge: config` commit; a config link chain that cannot be followed to a file inside the repository (§"Config file"); a committed link at or under the snooze folder or on the way to it (§"Snooze record"); waiver-file edit outside a waiver-only `memforge: waiver` commit (§"Audit waivers").
 
-**Comparison by meaning (v2.0.0+, pending release).** Every Tier 2 rule compares parsed values, not text.
-- A conforming audit reads both versions of a changed memory through the reader rules of §"OKF bundle profile (v2.0.0+, pending release)" and compares MemForge values as parsed YAML 1.1 values.
+**Comparison by meaning (v2.0.0+).** Every Tier 2 rule compares parsed values, not text.
+- A conforming audit reads both versions of a changed memory through the reader rules of §"OKF bundle profile (v2.0.0+)" and compares MemForge values as parsed YAML 1.1 values.
 - Moving a key between its bare and prefixed forms is not a change.
 - Changing a projected OKF key is not a change.
 - Regenerating `index.md` is not a change.
@@ -889,7 +889,7 @@ Three cases cover most stores. Full walkthroughs are in `docs/team-bootstrap.md`
 - **A company with single sign-on and required signed commits.** The host requires signed commits, a code owners rule covers `.memforge/`, and the list is generated from the identity provider's key records. In `gpg` mode each receiver's keyring holds the signers' public keys. Receivers run `memforge sync --trust-head <commit>` once. The host enforces signing; `sync` enforces the committed list.
 - **Keyless (`gitsign`).** `.memforge/allowed_identities` lists each certificate identity and issuer. Receivers install `gitsign` with their organization's trust configuration and run `memforge sync --trust-head <commit>`. Needs network access to the trust roots and the log.
 
-## Migration operation (v2.0.0+, pending release)
+## Migration operation (v2.0.0+)
 
 ### Recognition
 
@@ -977,9 +977,9 @@ A 1.x release that conforms to this section reads `spec_version` in `.memforge/c
 - MUST print a message naming the upgrade direction;
 - MAY still read the folder, using the bare `sensitivity` and `access` keys.
 
-It recognizes `memforge: migrate 2.0` and `memforge: migrate 1.x` commits under the rules of §"Migration operation (v2.0.0+, pending release)", and compares Tier 2 changes by meaning. A 1.x release that does not conform to this section is not supported on a 2.0 folder.
+It recognizes `memforge: migrate 2.0` and `memforge: migrate 1.x` commits under the rules of §"Migration operation (v2.0.0+)", and compares Tier 2 changes by meaning. A 1.x release that does not conform to this section is not supported on a 2.0 folder.
 
-## Export operation (v2.0.0+, pending release)
+## Export operation (v2.0.0+)
 
 The export operation builds a separate OKF v0.3 bundle for sharing. It is the only operation that supports sending MemForge content beyond the operator's own machine and tools.
 
@@ -1154,7 +1154,7 @@ Entries for v0.5.0 through v0.5.3 describe the in-repo trust model that v1.0.0 r
 - v0.6.3 , patch bump: deterministic pointer-hook truncation. The index generator MUST keep every emitted `MEMORY.md` pointer line within the 180-byte cap by truncating the hook on a UTF-8 boundary + appending `...`; the authoritative full `description` stays in frontmatter + the recall index, so truncation is lossless for recall (§"MEMORY.md format"). Closes the long-standing gap where a rich `description` produced an over-cap generated pointer line, reconciling the generator with the existing 180-byte audit check. No frontmatter or normative-contract change; every v0.6.2 folder remains conformant under v0.6.3 readers and regenerating an index only shortens over-cap hooks. (Spec VERSION jumps 0.6.2 -> 0.6.3; there is no 0.6.2-internal change.)
 - v0.6.1 , patch bump: adds the §"Recall-readiness lint" section (defines the lint operation by the dimensions it scores and a normative cloud-dispatch safety posture, NOT by a scoring algorithm; lint is advisory, read-only, and never a hard gate) plus the §"Tier and recall (clarification, v0.6.1+)" note (a live `tier: detail` memory is recall-eligible on the same terms as an `index`-tier memory; the `index`/`detail` split governs the session-start `MEMORY.md` hotlist, not query-driven recall). Reference implementation: the `memory-lint` reader scores recall-readiness + token cost, and `memory-audit` adds spec-mandated recall-field WARNs plus an advisory always-set budget WARN. No frontmatter or normative-contract change, so every v0.6.0 folder remains conformant under v0.6.1 readers.
 - v1.0.0 , major bump: commit trust replaces the in-repo trust model. Removes the sections "v0.5.0 surface map", "Multi-identity primitives" (except its frontmatter fields, replaced by the advisory attribution fields), "Signed envelope scope", "Mixed v0.4 / v0.5 deployment posture", "Agent session attestation content scope", "Cryptographic attribution", "Operator identity + cross-store references", "Messaging adapter contract", "Key lifecycle + revocation" and "Cross-cutting fail-closed posture". Replaces "Security considerations", "Privacy considerations" and "Known limitations". Adds §"Commit trust (v1.0.0+)": per-mode signer lists committed to the store (`ssh`, `gpg`, `keyless`), mode derived from the list in a commit's first parent, isolated verification, the `memforge sync` operation with ordered steps, failure reasons and exit codes, one local state key, first-sync pins, and an explicit list of what it does not protect. Adds the optional advisory fields `agent_session` and `on_behalf_of`. Marks `identity` and `signature` legacy (preserved, never verified or written). Retires integrity invariants 16 to 25. Every folder well-formed under v0.8.0 remains well-formed.
-- v2.0.0 , major bump (pending release): OKF bundle profile.
+- v2.0.0 , major bump: OKF bundle profile.
   - Every folder is an OKF v0.3 bundle.
   - MemForge keys move under the `x-memforge-` prefix, with bare `sensitivity` and `access` mirrors.
   - Deprecated memories stay in place. `archive/` becomes `.archive/`.

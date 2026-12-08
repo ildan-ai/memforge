@@ -1,5 +1,5 @@
 """Verify a built 2.0 bundle against its original 1.x tree, then optionally
-commit (SPEC.md section "Migration operation (v2.0.0+, pending release)", step 3
+commit (SPEC.md section "Migration operation (v2.0.0+)", step 3
 "Verify").
 
 Every file path is handled as POSIX, folder-relative unless stated otherwise.

@@ -1,6 +1,6 @@
 """Preflight checks before a 1.x -> 2.0 migration.
 
-SPEC.md §"Migration operation (v2.0.0+, pending release)", step 1 "Preflight".
+SPEC.md §"Migration operation (v2.0.0+)", step 1 "Preflight".
 
 Checks: audit BLOCKERs, DLP cross-check, reserved names, case collisions,
 access label conflicts.  Every check runs on the working tree and, when the
@@ -435,7 +435,7 @@ def _head_tree(folder: Path) -> Iterator[tuple[Path, list[str]] | None]:
 def audit_blockers_1x(tree: Path, cfg: dict) -> list[str]:
     """Run ``audit_target`` and return the ``"violations"`` list.
 
-    SPEC.md §"Migration operation (v2.0.0+, pending release)", preflight
+    SPEC.md §"Migration operation (v2.0.0+)", preflight
     step: "audit reports no BLOCKER under the 1.x rules".
 
     Staleness is not a violation (``stale_days=90``, the CLI default).
@@ -785,7 +785,7 @@ def _run_checks_on(
 def preflight(folder: Path) -> PreflightResult:
     """Run the preflight checks for a migration from 1.x to 2.0.
 
-    SPEC.md §"Migration operation (v2.0.0+, pending release)", step 1.
+    SPEC.md §"Migration operation (v2.0.0+)", step 1.
 
     Parameters
     ----------

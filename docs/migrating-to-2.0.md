@@ -43,7 +43,7 @@ The migration runs on its own after `memory-index-gen`, `memforge-resolve` or `m
 - `migrate.auto` isn't set to `false`;
 - your store passes audit and the DLP check, has no file named `index.md` or `log.md` (OKF reserves both), and has no two files whose names differ only by letter case.
 
-Otherwise the store stays on the 1.0 format and keeps working. `memory-index-gen` and `memforge-resolve` print the reason on the error stream, one line naming a short code, and `memforge migrate --dry-run` shows the whole plan:
+Otherwise the store stays on the 1.0 format and keeps working. `memory-index-gen` and `memforge-resolve` print the reason on the error stream, one line naming a short code. `memory-watch` does not print the reason, so for a store it writes to that stays on 1.0, run this to see the whole plan:
 
 ```bash
 memforge migrate --dry-run

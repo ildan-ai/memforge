@@ -1,5 +1,5 @@
 """Run the migration operation of SPEC.md section "Migration operation
-(v2.0.0+, pending release)".
+(v2.0.0+)".
 
 The preconditions follow the section: ``migrate.auto`` gates the automatic
 run, and a shared store (a repository with a remote, or a store with a signer

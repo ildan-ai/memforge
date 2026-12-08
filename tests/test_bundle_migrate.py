@@ -1,6 +1,6 @@
 """Tests for folder-format recognition and 1.0 <-> 2.0 per-file conversion.
 
-See SPEC.md §"Migration operation (v2.0.0+, pending release)".
+See SPEC.md §"Migration operation (v2.0.0+)".
 """
 
 from __future__ import annotations

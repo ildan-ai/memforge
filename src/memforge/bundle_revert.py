@@ -1,6 +1,6 @@
 """Revert a migration: turn a 2.0 folder back into a 1.0 folder.
 
-SPEC.md §"Migration operation (v2.0.0+, pending release)" §"Revert": the
+SPEC.md §"Migration operation (v2.0.0+)" §"Revert": the
 revert follows the same build, verify and swap steps as the migration, in
 the reverse direction, and does not use ``git revert``.  It converts every
 memory, including memories created after the migration, back to 1.0 form;

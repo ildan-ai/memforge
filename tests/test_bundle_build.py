@@ -1,6 +1,6 @@
 """Tests for memforge.bundle_build.
 
-SPEC.md §"Migration operation (v2.0.0+, pending release)", step 2 "Build".
+SPEC.md §"Migration operation (v2.0.0+)", step 2 "Build".
 """
 
 from __future__ import annotations

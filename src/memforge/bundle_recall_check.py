@@ -1,6 +1,6 @@
 """Compare recall results between an original and a migrated 2.0 folder.
 
-SPEC.md section "Migration operation (v2.0.0+, pending release)" step 3
+SPEC.md section "Migration operation (v2.0.0+)" step 3
 (Verify): "for every live memory, recall returns the same uids under the
 default ceiling, when queried by the memory's name, triggers and tags".
 """

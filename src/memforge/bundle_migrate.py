@@ -1,6 +1,6 @@
 """Folder-format recognition and pure 1.0 <-> 2.0 per-file conversion.
 
-SPEC.md §"Migration operation (v2.0.0+, pending release)": the Recognition
+SPEC.md §"Migration operation (v2.0.0+)": the Recognition
 subsection, and Commit prefixes.  ``folder_format`` reads
 ``.memforge/config.yaml`` the same bounded way ``load_config`` does.
 ``to_2_0`` and ``to_1_0`` convert one memory's frontmatter between the two

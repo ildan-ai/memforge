@@ -1,6 +1,6 @@
 """Tests for memforge.bundle_preflight.
 
-SPEC.md §"Migration operation (v2.0.0+, pending release)", step 1 "Preflight".
+SPEC.md §"Migration operation (v2.0.0+)", step 1 "Preflight".
 """
 
 from __future__ import annotations
