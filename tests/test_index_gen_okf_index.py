@@ -250,22 +250,20 @@ def test_audit_add_defaults_is_still_refused_on_a_2_0_folder(tmp_path: Path, cap
     assert _snapshot(two) == before
 
 
-def test_broken_config_prints_no_extra_warning_in_write_mode(tmp_path: Path, capsys):
-    """Pins: write mode on a 1.x folder with a broken config adds exactly one warning over print mode, as before 2.0 index emission."""
+def test_broken_config_refuses_in_every_mode(tmp_path: Path, capsys):
+    """Pins: a broken config refuses in print and write mode alike and writes no MEMORY.md."""
     folder = tmp_path / "broken"
     (folder / ".memforge").mkdir(parents=True)
     (folder / ".memforge" / "config.yaml").write_bytes(b'spec_version: "bad"\n')
     (folder / "a.md").write_bytes(
         b"---\nname: A\ndescription: d\ntype: reference\ntier: index\n---\nx\n"
     )
-    rc, _, printed_err = _run(folder, "print", capsys)
-    assert rc == 0
-    rc, out, written_err = _run(folder, "write", capsys)
-    assert rc == 0
-    assert "WROTE" in out
-    assert "reading" in printed_err
-    # Write mode probes the folder format once more than print mode; the 2.0 emission adds none.
-    assert written_err.count("reading") == printed_err.count("reading") + 1
+    for mode in ("print", "write", "check"):
+        rc, out, err = _run(folder, mode, capsys)
+        assert rc == 1
+        assert "WROTE" not in out
+        assert "fix .memforge/config.yaml" in err
+    assert not os.path.exists(folder / "MEMORY.md")
 
 
 def test_format_is_probed_once_per_run(tmp_path: Path, capsys, monkeypatch):

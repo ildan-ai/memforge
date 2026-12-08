@@ -259,13 +259,14 @@ def test_mixed_form_folder_matches_1x_output(tmp_path: Path, capsys):
     assert out_mixed == out_one.replace(DELTA_LINE, "")
 
 
-def test_broken_config_warns_and_reads_as_1x(tmp_path: Path, capsys):
-    """Pins: a folder whose config has a bad spec_version warns on stderr and is read as 1.x."""
+def test_broken_config_refuses_and_prints_nothing(tmp_path: Path, capsys):
+    """Pins: a folder whose config has a bad spec_version is refused (exit 1, no index text on stdout), not read as 1.x."""
     folder = make_invalid_config(tmp_path)
     rc, out, err = _print(folder, capsys)
-    assert rc == 0
-    assert "warning" in err
-    assert "[Alpha](decision_a.md)" in out
+    assert rc == 1
+    assert out == ""
+    assert "fix .memforge/config.yaml" in err
+    assert "MEMORY.md not built" in err
 
 
 def test_parentless_ignores_generated_files_and_dot_archive(tmp_path: Path):
