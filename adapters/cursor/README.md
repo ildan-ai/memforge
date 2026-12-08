@@ -29,7 +29,7 @@ Cursor adapter for MemForge. Surfaces a memory folder via Cursor's `.cursor/rule
 
 - **Auto-load**: rules in `.cursor/rules/` are surfaced to the model on every chat. Pointing one at `MEMORY.md` gives MemForge a session-start surface equivalent to Claude Code's `autoMemoryDirectory`.
 - **Auto-commit**: `memory-watch` commits on every settled filesystem write inside the memory folder. It stages the memory `.md` files outside `.memforge/` by name, never `.memforge/` itself (the recall index is a local cache and is never committed), and commits just those names. Same effect as the Claude Code `PostToolUse` hook, just driven by filesystem events instead of tool events.
-- **All MemForge tools**: `memory-audit-deep`, `memory-rollup`, `memory-query`, `memory-cluster-suggest`, `memory-dlp-scan`, `memory-audit-log`, etc. all work unchanged. They operate on the filesystem, not on the agent.
+- **All MemForge tools**: `memory-audit-deep`, `memory-rollup`, `memory-query`, `memory-cluster-suggest`, `memory-dlp-scan`, `memory-audit-log`, etc. work unchanged on both store forms, except `memory-rollup`, `memory-frontmatter-backfill --apply` and `memory-audit --add-defaults`, which refuse a 2.0 store and change nothing. They operate on the filesystem, not on the agent.
 - **Sensitivity filtering**: Cursor rules support `alwaysApply: false` + glob scoping. You can split sensitive memories into a separate folder and load only the public-tier ones via a more restrictive rule.
 
 ## What does NOT work (vs Claude Code adapter)

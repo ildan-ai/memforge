@@ -24,7 +24,7 @@ You can invoke these directly when the operator asks for memory operations:
 - `memory-audit-deep --strict`: verify memory integrity (UID uniqueness, taxonomy compliance, supersedes resolution, broken links, rollup staleness).
 - `memory-query --topic <X> --type <Y>`: find memories by frontmatter.
 - `memory-cluster-suggest`: surface candidate rollup clusters.
-- `memory-rollup create --slug <name> <files>`: pull files into a topic subfolder + generate README parent.
+- `memory-rollup create --slug <name> <files>`: pull files into a topic subfolder + generate README parent. 1.x stores only; a 2.0 store refuses it.
 - `memory-dlp-scan --staged --strict`: pre-commit scan for credentials / secrets / PII.
 - `memory-audit-log verify`: check the audit log's hash chain.
 
