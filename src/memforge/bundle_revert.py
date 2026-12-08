@@ -5,8 +5,9 @@ revert follows the same build, verify and swap steps as the migration, in
 the reverse direction, and does not use ``git revert``.  It converts every
 memory, including memories created after the migration, back to 1.0 form;
 moves deprecated memories into ``archive/`` and renames ``.archive/`` back
-to ``archive/``; restores links from the link mapping; sets
-``migrate.auto: false``; verifies with the 1.x audit, which recognizes the
+to ``archive/``; restores links from the link mapping; rebuilds ``MEMORY.md`` as the
+1.x generator writes it; sets ``migrate.auto: false``; verifies with the
+1.x audit, which recognizes the
 migration commit prefixes; and commits as ``memforge: migrate 1.x``.
 
 The per-file helpers are pure; `build_revert` does the file work in a
@@ -17,10 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import difflib
 import json
 import os
 import posixpath
 import re
+import shutil
+import stat
 import tempfile
 import time
 import urllib.parse
@@ -48,6 +52,7 @@ from memforge.bundle_links import (
     _is_masked,
     _resolve_to_abs,
     _WIKILINK_RE,
+    convert_archive_links,
 )
 from memforge.bundle_migrate import (
     FolderFormatError,
@@ -101,6 +106,9 @@ DEFAULT_1X_SPEC_VERSION = "1.0.0"
 #: The commit message of the revert commit.  The 1.x audit recognizes this
 #: prefix, so the verification the spec asks for runs on the committed tree.
 REVERT_COMMIT_MESSAGE = "memforge: migrate 1.x"
+
+#: A full commit id as git prints it (SHA-1 or SHA-256).
+_COMMIT_ID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +716,10 @@ class RevertTree:
         ``(path, kind, target, reason)`` of each link failure the folder
         already had before the revert.  A link broken before the revert must
         not make the revert impossible: only links the revert broke count.
+    archived_uids:
+        The uids of the memories that sat in ``.archive/`` before the revert.
+        A ``mem:`` link to one of them is what the migration turned into plain
+        text, so restoring it is not a broken link.
     """
 
     built: BuiltTree
@@ -719,6 +731,7 @@ class RevertTree:
     links_restored: int
     links_unrestored: int
     links_before: frozenset[tuple[str, str, str, str]] = frozenset()
+    archived_uids: frozenset[str] = frozenset()
 
 
 def _walk_md(root: Path) -> list[str]:
@@ -762,46 +775,191 @@ def _is_memory_fm(fm: dict) -> bool:
     )
 
 
-def _load_link_mapping(folder: Path, now: float) -> dict[str, list[dict]]:
-    """Return the migration's link mapping, or ``{}`` when unusable.
+def _render_1x_memory_md(folder: Path) -> str:
+    """The MEMORY.md the 1.x generator writes for *folder*.
 
-    The mapping is only honored while the migration's keep window lasts,
-    only when it sits at its own path (no link redirects the read), and
-    only when it fits the read bound.  Anything unexpected, including a
-    file over the read bound or text that does not parse, degrades to
-    ``{}``: without a mapping the revert simply leaves links as they are.
+    *folder* already carries the 1.x ``spec_version``, so the generator applies
+    no index ceiling: it lists every live memory, as it did before the
+    migration, restricted and privileged ones included.  A memory the
+    generator refuses is left out, as the generator leaves it out; the 1.x
+    audit then reports it.
+    """
+    # Imported here: the generator's module pulls in the write path, which the
+    # rest of this module does not need.
+    from memforge.cli.index_gen import discover_index_files, render
+
+    files = [mf for mf in discover_index_files(folder) if mf.refusal is None]
+    return render(folder, files, None, None, None)
+
+
+def _load_link_mapping(
+    folder: Path, now: float
+) -> tuple[str, dict[str, list[dict]]]:
+    """Return ``(base, files)`` of the migration's link mapping, or ``("", {})``.
+
+    ``base`` is the pre-migration commit the mapping names (``""`` when it is
+    missing or is not a commit id) and ``files`` maps a file to its recorded
+    hunks.  The mapping is only honored while the migration's keep window
+    lasts, only when it sits at its own path (no link redirects the read), and
+    only when it fits the read bound.  Anything unexpected, including a file
+    over the read bound or text that does not parse, degrades to ``("", {})``:
+    without a mapping the revert simply leaves links as they are.
     """
     if not _is_own_path(folder, ".memforge", "migration-2.0-links.json"):
-        return {}
+        return ("", {})
     path = folder / LINKS_PATH
     if not os.path.isfile(path) or os.path.islink(path):
-        return {}
+        return ("", {})
     try:
         mtime = os.stat(path).st_mtime
     except OSError:
-        return {}
+        return ("", {})
     if not 0 <= now - mtime < LINKS_KEEP_SECONDS:
-        return {}
+        return ("", {})
     try:
         with open(path, "rb") as f:
             raw = f.read(8 * 1024 * 1024 + 1)
         if len(raw) > 8 * 1024 * 1024:
-            return {}
+            return ("", {})
         data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
-        return {}
+        return ("", {})
     if not isinstance(data, dict):
-        return {}
+        return ("", {})
     if data.get("version") != 1 or not isinstance(data.get("files"), dict):
-        return {}
+        return ("", {})
+    base = data.get("base")
+    if not isinstance(base, str) or not _COMMIT_ID_RE.fullmatch(base):
+        base = ""
     files = data["files"]
-    return {
-        k: v for k, v in files.items() if isinstance(k, str) and isinstance(v, list)
-    }
+    return (
+        base,
+        {
+            k: v
+            for k, v in files.items()
+            if isinstance(k, str) and isinstance(v, list)
+        },
+    )
+
+
+def _expected_hunks(
+    base_text: str,
+    relpath: str,
+    base_files: frozenset[str],
+    archived_paths: dict[str, str],
+) -> list[dict]:
+    """The hunks the migration recorded for the pre-migration file *base_text*.
+
+    The migration rewrote links into the archive with
+    :func:`convert_archive_links` and cut the body difference into hunks with
+    ``difflib``; this repeats both on the pre-migration text.  *base_files* is
+    every file of the folder then (folder-relative POSIX paths) and
+    *archived_paths* maps the uid of each archived memory to its ``archive/``
+    path.
+    """
+    old_fm, old_body = frontmatter.parse(base_text)
+    converted = convert_archive_links(
+        base_text, relpath, base_files, archived_paths
+    ).text
+    _, new_body = frontmatter.parse(converted)
+    old_lines = (old_body if old_fm else base_text).splitlines(keepends=True)
+    new_lines = (new_body if old_fm else converted).splitlines(keepends=True)
+    ops = difflib.SequenceMatcher(
+        None, old_lines, new_lines, autojunk=False
+    ).get_opcodes()
+    return [
+        {"op": tag, "old": old_lines[i1:i2], "new": new_lines[j1:j2]}
+        for tag, i1, i2, j1, j2 in ops
+        if tag != "equal"
+    ]
+
+
+def _hunks_were_recorded(
+    hunks: list[dict],
+    base_text: str,
+    relpath: str,
+    base_files: frozenset[str],
+    archived_paths: dict[str, str],
+) -> bool:
+    """True when every hunk is one the migration itself recorded.
+
+    The mapping file is written outside git, so anyone who can write the
+    folder can edit it.  Each hunk must equal a hunk the migration's own
+    rewrite makes of the pre-migration file (:func:`_expected_hunks`): the
+    ``old`` lines are real lines of that file, and the ``new`` lines are what
+    the rewrite turned them into, so a restored link can only be one the
+    migration took out.
+    """
+    expected = _expected_hunks(base_text, relpath, base_files, archived_paths)
+    return all(hunk in expected for hunk in hunks)
+
+
+def _pre_migration_text(
+    git: str, top: Path, commit: str, rel: str, relpath: str
+) -> str | None:
+    """The text of *relpath* in the pre-migration *commit*, or None."""
+    try:
+        return _read_git(
+            git, top, "show", f"{commit}:{_repo_path(rel, relpath)}"
+        )
+    except BuildError:
+        return None
+
+
+def _pre_migration_files(
+    git: str, top: Path, commit: str, rel: str
+) -> frozenset[str] | None:
+    """The files of the folder at the pre-migration *commit*, or None.
+
+    Folder-relative POSIX paths, any extension, without the paths the
+    migration's own file walk skips (those under a dot-prefixed folder).
+    """
+    tree = commit if rel == "." else f"{commit}:{rel}"
+    try:
+        out = _git(
+            git, top, "ls-tree", "-r", "--name-only", "-z", tree
+        ).stdout
+    except BuildError:
+        return None
+    names = (
+        chunk.decode("utf-8", errors="replace") for chunk in out.split(b"\0")
+    )
+    return frozenset(
+        name
+        for name in names
+        if name and not any(
+            part.startswith(".") for part in name.split("/")[:-1]
+        )
+    )
+
+
+def _config_status(git: str, top: Path, rel: str) -> str:
+    """The stripped ``git status`` of the folder's config file, or ``""``.
+
+    *rel* is the folder's path relative to the repository top (``"."`` at the
+    top).  Anything but the empty string means the config has uncommitted
+    changes, and the revert refuses to build on it.
+    """
+    if rel == ".":
+        config_pathspec = ".memforge/config.yaml"
+    else:
+        config_pathspec = f"{rel}/.memforge/config.yaml"
+    return _read_git(
+        git,
+        top,
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignored",
+        "--",
+        config_pathspec,
+    ).strip()
 
 
 @contextlib.contextmanager
-def build_revert(folder: Path) -> Iterator[RevertTree]:
+def build_revert(
+    folder: Path, *, links_folder: Path | None = None
+) -> Iterator[RevertTree]:
     """Build the reverted 1.x tree in a separate git worktree.
 
     Yields a :class:`RevertTree` describing the staged result.  On exit
@@ -812,6 +970,10 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
     ----------
     folder:
         Path to a MemForge 2.0 memory folder.
+    links_folder:
+        Where the link mapping is read from; *folder* when None.  The plan
+        rehearses in a copy of the repository, which does not hold the
+        mapping (it is never committed).
 
     Yields
     ------
@@ -866,25 +1028,11 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
         top_real = os.path.realpath(top)
 
         # dirty_config
-        if rel == ".":
-            config_pathspec = ".memforge/config.yaml"
-        else:
-            config_pathspec = f"{rel}/.memforge/config.yaml"
-        status = _read_git(
-            git,
-            top,
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored",
-            "--",
-            config_pathspec,
-        )
-        if status.strip():
+        status = _config_status(git, top, rel)
+        if status:
             raise RevertRefused(
                 "dirty_config",
-                "config.yaml has uncommitted changes: "
-                f"{status.strip()[:200]}",
+                f"config.yaml has uncommitted changes: {status[:200]}",
             )
 
         # archive_target_exists: the rename target of .archive/ must be free,
@@ -949,7 +1097,19 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
             links_before = frozenset()
         # The mapping lives in the real folder; the worktree only holds the
         # committed tree, which never contains it.
-        mapping = _load_link_mapping(folder, time.time())
+        link_base, mapping = _load_link_mapping(
+            folder if links_folder is None else links_folder, time.time()
+        )
+        # The mapping is trusted only when it names the commit the migration
+        # tagged: the file is not committed and anyone who can write the
+        # folder can edit it.
+        try:
+            pre_commit = _read_git(
+                git, top, "rev-parse", "--verify", "-q", f"{PRE_TAG}^{{commit}}"
+            ).strip()
+        except BuildError:
+            pre_commit = ""
+        mapping_trusted = bool(link_base) and link_base == pre_commit
 
         removed: list[str] = []
         moves: dict[str, str] = {}
@@ -958,6 +1118,7 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
         staged_texts: dict[str, tuple[str, str]] = {}
         originals: dict[str, str] = {}
         taken: set[str] = set()
+        archived_paths: dict[str, str] = {}
 
         for relpath in files:
             is_arch = relpath.startswith(".archive/")
@@ -987,6 +1148,12 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
                 continue
 
             if _is_memory_fm(fm):
+                if is_arch:
+                    arch_uid = read_memory(fm).values.get("uid")
+                    if isinstance(arch_uid, str) and arch_uid:
+                        archived_paths[arch_uid] = "archive/" + relpath[
+                            len(".archive/") :
+                        ]
                 new_text, did = convert_memory_text(text)
                 if is_arch:
                     dest = "archive/" + relpath[len(".archive/"):]
@@ -1019,12 +1186,31 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
         archive_listing = _archive_listing(built, moves)
         links_restored = 0
         links_unrestored = 0
+        base_files = (
+            _pre_migration_files(git, top, link_base, rel)
+            if mapping_trusted
+            else None
+        )
         for relpath in files:
             if relpath.startswith(".archive/"):
                 continue
             if relpath not in mapping or relpath not in staged_texts:
                 continue
             new_text, dest = staged_texts[relpath]
+            base_text = (
+                _pre_migration_text(git, top, link_base, rel, relpath)
+                if mapping_trusted
+                else None
+            )
+            if (
+                base_text is None
+                or base_files is None
+                or not _hunks_were_recorded(
+                    mapping[relpath], base_text, relpath, base_files, archived_paths
+                )
+            ):
+                links_unrestored += len(mapping[relpath])
+                continue
             _, body = frontmatter.parse(new_text)
             # The body must still be the text's tail, or the frontmatter
             # boundary cannot be located reliably.
@@ -1117,10 +1303,37 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
         _write_inside(built, ".memforge/config.yaml", new_cfg)
         written.append(".memforge/config.yaml")
 
+        # (e) MEMORY.md, rebuilt as the 1.x generator writes it for the
+        # reverted tree.  The 2.0 file leaves out the memories above the
+        # index ceiling, which a 1.x folder must list, and it can name
+        # memories the revert moved into archive/.
+        _write_inside(built, "MEMORY.md", _render_1x_memory_md(built))
+
         # -- Stage ---------------------------------------------------------
 
         stage_pathspec = "." if rel == "." else rel
         _git(git, wt, "add", "-A", "--", stage_pathspec)
+
+        # MEMORY.md counts as written only when git sees a change once it is
+        # staged: line-ending handling can store the rebuilt file byte for byte
+        # as the commit holds it, and listing such a file would fail the
+        # "written but not staged" check.
+        md_changed = _git(
+            git,
+            wt,
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            head,
+            "--",
+            _repo_path(rel, "MEMORY.md"),
+        ).stdout.strip(b"\0")
+        if md_changed:
+            if "MEMORY.md" not in written:
+                written.append("MEMORY.md")
+        elif "MEMORY.md" in written:
+            written.remove("MEMORY.md")
 
         # -- Yield result --------------------------------------------------
 
@@ -1142,6 +1355,7 @@ def build_revert(folder: Path) -> Iterator[RevertTree]:
             links_restored=links_restored,
             links_unrestored=links_unrestored,
             links_before=links_before,
+            archived_uids=frozenset(archived_paths),
         )
 
     except BaseException as exc:
@@ -1458,6 +1672,14 @@ def _verify_revert(tree: RevertTree, git: str) -> list[str]:
                 continue
             if failure.reason == "archived":
                 continue
+            mem_uid = re.fullmatch(r"mem:([A-Za-z0-9_\-]+)", failure.target)
+            if (
+                failure.kind == "mem"
+                and failure.reason == "unknown_uid"
+                and mem_uid is not None
+                and mem_uid.group(1) in tree.archived_uids
+            ):
+                continue
             target = urllib.parse.unquote(failure.target)
             if posixpath.basename(target) in moved_basenames:
                 continue
@@ -1586,6 +1808,114 @@ def revert(folder: Path) -> Outcome:
 # ---------------------------------------------------------------------------
 
 
+def _remove_tree(path: str) -> None:
+    """Delete *path*, read-only object files included (git writes them so)."""
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        for name in filenames:
+            target = os.path.join(dirpath, name)
+            if not os.path.islink(target):
+                try:
+                    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _git_setting(git: str, top: Path, key: str, fallback: str) -> str:
+    """The effective value of git setting *key* in *top*, or *fallback*."""
+    try:
+        value = _read_git(git, top, "config", "--get", key).strip()
+    except BuildError:
+        value = ""
+    return value or fallback
+
+
+def _rehearse(
+    folder: Path, git: str, top: Path
+) -> tuple[tuple[Refusal, ...], int | None]:
+    """Run the revert up to the swap in a throwaway clone of the repository.
+
+    Returns ``(refusals, links_restored)``: the refusal the real revert would
+    end with (empty when it would succeed) and how many link hunks it would
+    restore (None when it could not get that far).  The clone lives in the
+    system temp folder and is deleted, so the folder, its repository and its
+    git metadata are never written, and the plan can still name a failure only
+    the build, the commit or the 1.x audit reveals.  The clone takes none of
+    the repository's own hooks or local settings except the commit identity.
+    """
+    result: tuple[tuple[Refusal, ...], int | None] | None = None
+    tmp_dir: str | None = None
+    try:
+        rel = _folder_rel(folder, top)
+        system_tmp = os.path.realpath(tempfile.gettempdir())
+        if _is_within(system_tmp, os.path.realpath(folder)) or _is_within(
+            system_tmp, os.path.realpath(top)
+        ):
+            raise BuildError(
+                "temporary directory is inside the folder or its "
+                "repository; set TMPDIR elsewhere"
+            )
+        tmp_dir = tempfile.mkdtemp(prefix="memforge-revert-plan-")
+        clone = Path(tmp_dir) / "clone"
+        _git(
+            git,
+            Path(tmp_dir),
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            # --shared makes the clone read the repository's objects through
+            # an alternates file instead of linking or copying them, so
+            # nothing the clone writes or deletes, file modes included, can
+            # reach the repository.
+            "--shared",
+            "--template=",
+            "--",
+            str(top),
+            str(clone),
+        )
+        if rel == ".":
+            _git(git, clone, "checkout", "--quiet", "--force", "HEAD")
+        else:
+            _git(git, clone, "checkout", "--quiet", "HEAD", "--", rel)
+        for key, fallback in (
+            ("user.name", "memforge plan"),
+            ("user.email", "plan@example.invalid"),
+        ):
+            _git(git, clone, "config", key, _git_setting(git, top, key, fallback))
+        clone_folder = clone if rel == "." else clone / rel
+        with build_revert(clone_folder, links_folder=folder) as tree:
+            sha, problems = _commit_revert(tree, git)
+            if sha is None:
+                result = (
+                    (Refusal("commit_failed", ", ".join(sorted(set(problems))[:5])),),
+                    None,
+                )
+            else:
+                failures = _verify_revert(tree, git)
+                if failures:
+                    result = (
+                        (Refusal("verify_failed", ", ".join(failures[:5])),),
+                        tree.links_restored,
+                    )
+                else:
+                    result = ((), tree.links_restored)
+    except RevertRefused as exc:
+        result = ((Refusal(exc.code, str(exc)[:200]),), None)
+    except FolderFormatError as exc:
+        result = ((Refusal("bad_spec_version", str(exc)[:200]),), None)
+    except BuildError as exc:
+        # A failure while the clone was being removed does not undo a result
+        # that was already reached.
+        if result is None:
+            result = ((Refusal("build_error", str(exc)[:200]),), None)
+    finally:
+        if tmp_dir is not None:
+            _remove_tree(tmp_dir)
+    if result is None:
+        result = ((Refusal("build_error", "the rehearsal produced no result"),), None)
+    return result
+
+
 @dataclass(frozen=True)
 class RevertPlan:
     """The read-only result of planning a revert.
@@ -1624,10 +1954,12 @@ class RevertPlan:
 def plan_revert(folder: Path) -> RevertPlan:
     """Build the read-only revert plan for *folder*.
 
-    Never writes a file and never creates a worktree.  Each step returns
-    early: the plan carries the values known so far, with zero counts.  A
-    folder that cannot be parsed is reported as ``unknown``; a 1.x folder
-    has nothing to revert, which is a refusal, not an error.
+    Never writes to the folder or its repository.  The cheap checks come first
+    and each returns early with the values known so far; when they all pass,
+    the whole revert is rehearsed in a throwaway clone (see :func:`_rehearse`),
+    so a refusal only the build, the commit or the 1.x audit reveals shows
+    here too.  A folder that cannot be parsed is reported as ``unknown``; a
+    1.x folder has nothing to revert, which is a refusal, not an error.
     """
     try:
         fmt = folder_format(folder)
@@ -1740,8 +2072,23 @@ def plan_revert(folder: Path) -> RevertPlan:
             archive_files += len(filenames)
 
     mapping_links = sum(
-        len(v) for v in _load_link_mapping(folder, time.time()).values()
+        len(v) for v in _load_link_mapping(folder, time.time())[1].values()
     )
+
+    if git is not None and top is not None and not refusals:
+        config_status = _config_status(git, top, _folder_rel(folder, top))
+        if config_status:
+            refusals.append(
+                Refusal(
+                    "dirty_config",
+                    f"config.yaml has uncommitted changes: {config_status[:200]}",
+                )
+            )
+    if git is not None and top is not None and not refusals:
+        rehearsed, restored = _rehearse(folder, git, top)
+        refusals.extend(rehearsed)
+        if restored is not None:
+            mapping_links = restored
 
     return RevertPlan(
         folder=folder,
