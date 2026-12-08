@@ -72,6 +72,7 @@ from memforge.cli._concurrency_audit import _is_valid_slug  # noqa: E402
 
 from memforge.bundle_index import IndexEntry, IndexFrontmatterError, build_indexes  # noqa: E402
 from memforge.bundle_write import holding  # noqa: E402
+from memforge.cli._after_write import after_write  # noqa: E402
 from memforge.discovery import _folder_names, _open_folder, _open_for_write, walk_md_files  # noqa: E402
 from memforge.bundle_migrate import FolderFormatError  # noqa: E402
 from memforge.discovery import folder_form  # noqa: E402
@@ -1488,6 +1489,8 @@ def main() -> int:
         result = process(f, args.mode, args.viewer_tier, args.viewer_teams, args.with_recall_index)
         if result != 0:
             rc = result
+        elif args.mode == "write":
+            after_write(f)
     return rc
 
 

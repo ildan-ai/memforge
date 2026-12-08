@@ -49,6 +49,8 @@ from memforge._programs import ProgramInFolder, find_program_outside, git_env
 from memforge.discovery import access_error
 from memforge._terminal import terminal_safe, visible
 
+from memforge.cli._after_write import after_write
+
 try:
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
@@ -181,6 +183,8 @@ class CommitDebouncer:
         ).returncode
         if rc == 0 and not self.quiet:
             print(f"[memory-watch] committed in {visible(self.repo)} at {now_utc()}", flush=True)
+        if rc == 0:
+            after_write(self.repo, interactive=False)
 
 
 class MemoryHandler(FileSystemEventHandler):

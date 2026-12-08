@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 from memforge._terminal import terminal_safe, visible
+from memforge.cli._after_write import after_write
 from memforge.bundle import PREFIXED_KEYS, load_strict, read_memory, restore_dropped
 from memforge.bundle_migrate import FolderFormatError
 from memforge.bundle_store import committed_frontmatter
@@ -306,6 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         total_unchanged += len(report.unchanged)
         total_refused += len(report.refused)
         total_skipped += len(report.skipped)
+        after_write(root)
 
     summary = (
         f"okf-project: {total_written} rewritten, "
