@@ -42,6 +42,12 @@ function Test-TouchesPattern([string]$regex) {
   return ($staged | Where-Object { $_ -match $regex }).Count -gt 0
 }
 
+function Test-IsMigrate() {
+  return ($msg -ceq 'memforge: migrate 2.0') -or ($msg -ceq 'memforge: migrate 1.x') -or
+    $msg.StartsWith('memforge: migrate 2.0 ', [System.StringComparison]::Ordinal) -or
+    $msg.StartsWith('memforge: migrate 1.x ', [System.StringComparison]::Ordinal)
+}
+
 function Stop-Commit([string]$problem, [string]$hint) {
   [Console]::Error.WriteLine('MemForge commit-msg hook: rejecting commit.')
   [Console]::Error.WriteLine("  $problem")
@@ -52,10 +58,10 @@ function Stop-Commit([string]$problem, [string]$hint) {
 # .memforge/config.yaml -> memforge: config (Tier 2 BLOCKER per spec).
 # Only the prefix is checked here; memory-audit checks the config-only rule.
 if (Test-TouchesExact '.memforge/config.yaml') {
-  if (-not (Test-StartsWith 'memforge: config')) {
+  if (-not ((Test-StartsWith 'memforge: config') -or (Test-IsMigrate))) {
     Stop-Commit `
-      ".memforge/config.yaml staged but commit prefix is not 'memforge: config'." `
-      "Per spec: config edits MUST land in 'memforge: config' commits that touch ONLY the config file (memory-audit checks that part)."
+      ".memforge/config.yaml staged but commit prefix is not 'memforge: config', 'memforge: migrate 2.0' or 'memforge: migrate 1.x'." `
+      "Per spec: config edits MUST land in 'memforge: config' commits that touch ONLY the config file (memory-audit checks that part). A 2.0 migration lands in 'memforge: migrate 2.0' or 'memforge: migrate 1.x'."
   }
 }
 

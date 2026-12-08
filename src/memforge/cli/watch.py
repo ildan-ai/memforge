@@ -48,6 +48,7 @@ from pathlib import Path
 from memforge._programs import ProgramInFolder, find_program_outside, git_env
 from memforge.discovery import access_error
 from memforge._terminal import terminal_safe, visible
+from memforge.store_version import StoreRefused, check_writable
 
 try:
     from watchdog.events import FileSystemEventHandler
@@ -122,6 +123,11 @@ class CommitDebouncer:
         # committing repo A's change into repo B's working directory. Bind every
         # git call to this repo with `-C <repo>` instead (mirrors resolve._git).
         repo = str(self.repo)
+        try:
+            check_writable(self.repo, "memory-watch")
+        except StoreRefused as exc:
+            sys.stderr.write(f"[memory-watch] not committing in {visible(self.repo)}: {visible(exc)}\n")
+            return
         # A watcher started from a git hook or a shell with GIT_DIR exported
         # would otherwise commit to that repository instead of this one.
         env = git_env()
@@ -242,6 +248,11 @@ def main() -> int:
             continue
         if not is_git_repo(f):
             sys.stderr.write(f"skip: {visible(f)} (not a git repo; run 'git init' first)\n")
+            continue
+        try:
+            check_writable(f, "memory-watch")
+        except StoreRefused as exc:
+            sys.stderr.write(f"skip: {visible(f)} ({visible(exc)})\n")
             continue
         try:
             git_found = find_program_outside("git", f) is not None

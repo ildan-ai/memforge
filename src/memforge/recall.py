@@ -48,6 +48,7 @@ from memforge.discovery import (
     write_text_inside,
 )
 from memforge.frontmatter import has_frontmatter, load_bounded, parse as _mf_parse
+from memforge.store_version import require_writable
 
 # --- artifact constants -----------------------------------------------------
 
@@ -447,9 +448,15 @@ def build_index(folder: Path, synonyms: Optional[dict[str, list[str]]] = None) -
 def write_index(folder: Path, payload: dict[str, Any]) -> Path:
     """Atomically write the index to <folder>/.memforge/recall-index.json.
 
+    Raises StoreRefused (an OSError) when the folder is not a 1.x store: the
+    cache is derived with the 1.x reading rules, which do not match the keys a
+    newer store uses, so it is not written there. Callers that treat an
+    OSError as "this store cannot be written" answer from memory instead.
+
     Raises SymlinkWriteRefused when the temporary file or the .memforge folder
     is a symlink: a planted link must not send the index outside the folder.
     """
+    require_writable(folder, "memory-recall (recall index cache)")
     folder = Path(folder)
     out = folder / INDEX_REL_PATH
     out.parent.mkdir(parents=True, exist_ok=True)

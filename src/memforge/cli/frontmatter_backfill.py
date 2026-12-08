@@ -60,6 +60,7 @@ from memforge.frontmatter import (  # noqa: E402
     render as _mf_render,
     VALID_TYPES,
 )
+from memforge.store_version import refuse_writes
 
 
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
@@ -431,6 +432,11 @@ def main() -> int:
     if not folders:
         sys.stderr.write("error: no folders specified and no defaults found\n")
         return 2
+
+    if args.apply:
+        rc = refuse_writes(folders, "memory-frontmatter-backfill --apply")
+        if rc is not None:
+            return rc
 
     if args.apply:
         print("=== APPLY MODE: changes will be written ===")

@@ -74,6 +74,7 @@ GENERATED_HEADER = (
 # recall. S5: single-sourced in memforge.constants alongside audit + validate.
 from memforge.constants import POINTER_LINE_BYTE_CAP  # noqa: E402
 from memforge._terminal import terminal_safe, visible  # noqa: E402
+from memforge.store_version import refuse_writes  # noqa: E402
 
 
 @dataclass
@@ -1202,6 +1203,11 @@ def main() -> int:
     if not folders:
         sys.stderr.write("error: no folders specified and no defaults found\n")
         return 2
+
+    if args.mode == "write":
+        rc = refuse_writes(folders, "memory-index-gen --write")
+        if rc is not None:
+            return rc
 
     rc = 0
     for f in folders:

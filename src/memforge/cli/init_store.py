@@ -18,6 +18,7 @@ from pathlib import Path
 from memforge._programs import ProgramInFolder, git_env, refuse_inside
 from memforge._sync_git import find_program
 from memforge.discovery import SymlinkWriteRefused, write_text_inside
+from memforge.store_version import refuse_writes
 
 LIST_FILES: dict[str, str] = {
     "ssh": "allowed_signers",
@@ -157,6 +158,9 @@ def cmd(args: argparse.Namespace) -> int:
     if not os.path.isdir(memory_root):
         print(f"memory-root {memory_root} is not a directory.", file=sys.stderr)
         return 2
+    rc = refuse_writes([memory_root], "memforge init-store")
+    if rc is not None:
+        return rc
 
     store_dir = memory_root / ".memforge"
     if os.path.islink(store_dir) or (os.path.exists(store_dir) and not os.path.isdir(store_dir)):

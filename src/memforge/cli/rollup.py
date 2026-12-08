@@ -43,6 +43,7 @@ from memforge.discovery import (
     write_text_inside,
 )
 from memforge.frontmatter import render as _render_frontmatter
+from memforge.store_version import refuse_writes
 
 
 HISTORY_DIRNAME = ".memforge-rollup-history"
@@ -710,6 +711,11 @@ def main() -> int:
         # resolver (env override -> grandfathered .claude layout -> ~/.memforge).
         from memforge.paths import default_memory_paths
         folder = default_memory_paths()[0]
+
+    if args.op in ("create", "undo") and not args.dry_run:
+        rc = refuse_writes([folder], f"memory-rollup {args.op}")
+        if rc is not None:
+            return rc
 
     if args.op == "create":
         files = [Path(f) for f in args.files]

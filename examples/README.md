@@ -6,7 +6,7 @@ Two flavors of every example: bash (macOS / Linux / Git Bash on Windows / WSL) a
 
 ## commit-msg hook: enforce `memforge:` prefix grammar
 
-Rejects commits violating the `memforge:` prefix grammar for Tier 2 scoped paths (config, waivers and snoozes), and a waiver commit that holds other files. Catches the bulk of common mistakes at commit time, before the diff lands in the audit trail. It does not check that a config commit touches only the config file, and it misses a snooze file whose name holds a newline; `memory-audit` reports both.
+Rejects commits violating the `memforge:` prefix grammar for Tier 2 scoped paths (config, waivers and snoozes), and a waiver commit that holds other files. A staged config file passes with `memforge: config`, `memforge: migrate 2.0` or `memforge: migrate 1.x`. Catches the bulk of common mistakes at commit time, before the diff lands in the audit trail. It does not check that a config commit touches only the config file, and it misses a snooze file whose name holds a newline; `memory-audit` reports both.
 
 ### bash version (`git-hooks/commit-msg`)
 

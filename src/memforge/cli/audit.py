@@ -31,6 +31,8 @@ from memforge.cli.index_gen import index_line_fields
 # S5: caps are single-sourced in memforge.constants so audit, validate, and
 # index-gen cannot drift (closes the 150-vs-180 split).
 from memforge.constants import MEMORY_MD_LINE_CAP, POINTER_LINE_BYTE_CAP
+from memforge.store_version import refuse_writes, store_is_2_x
+from memforge import __version__
 
 
 VALID_TYPES = {"user", "feedback", "project", "reference"}
@@ -1173,10 +1175,25 @@ def main(argv: list[str] | None = None) -> int:
     if len(missing) == len(targets):
         return 2 if args.strict else 0
 
+    if args.fix or args.add_defaults:
+        flags = " ".join(
+            flag for flag, on in (("--fix", args.fix), ("--add-defaults", args.add_defaults)) if on
+        )
+        rc = refuse_writes([t for t in targets if t not in missing], f"memory-audit {flags}")
+        if rc is not None:
+            return rc
+
     total_violations = 0
     json_reports: list[dict] = []
 
     for t in targets:
+        if t not in missing and store_is_2_x(t):
+            print(
+                f"memory-audit: {visible(t)} is a MemForge 2.x store; this MemForge "
+                f"{__version__} reads it as it is and checks it by the 1.x rules. "
+                "Upgrade MemForge for the 2.x checks.",
+                file=sys.stderr,
+            )
         nv, blob = audit_target(
             t,
             stale_days=args.stale_days,
