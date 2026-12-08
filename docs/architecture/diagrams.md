@@ -1,12 +1,14 @@
 # MemForge Architecture Diagrams
 
-Version: 1.0.0. Read with the [architecture overview](overview.md) and the [threat model](threat-model.md).
+Version: 2.0.0. Read with the [architecture overview](overview.md) and the [threat model](threat-model.md).
 
 ## What MemForge is
 
 MemForge is a file format and a set of command-line tools for the persistent memory of coding agents. A memory is a markdown file with YAML frontmatter in a memory folder. Agents and people write those files. The tools validate them, generate the `MEMORY.md` index, the recall index and an `AGENTS.md` surface from them, scan them for secrets, audit them, and commit them to git.
 
 MemForge has no server and holds no keys. Everything runs as the user on the user's machine, against folders the user owns. A folder that several people share is a git repository. `memforge sync` takes in new history from its remote only when every first-parent commit is signed by a signer the store's committed list names. The package's own code opens no network connection. The only programs it starts that can reach a network are the `git fetch` that `memforge sync` runs against the user's configured remote, and an LLM dispatcher command the operator supplies to `memory-dedup`, `memory-lint` or `memforge-detect`.
+
+A folder is in one of two formats, named by the major version of `spec_version` in `.memforge/config.yaml`. A 1.x folder keeps the 1.0 behavior and file form until it migrates. A 2.0 folder is an Open Knowledge Format (OKF) v0.3 bundle: MemForge's keys sit under the `x-memforge-` prefix, the OKF keys are computed from them on every write, `sensitivity` and `access` also stay bare, every folder that holds memories has a generated `index.md`, and `archive/` becomes `.archive/`. The 2.0 commands `memforge migrate`, `memforge export`, `memforge okf-check` and `memforge okf-project` open no network connection.
 
 The system has five planes:
 
@@ -16,7 +18,7 @@ The system has five planes:
 - **Remote**: the git remote a store syncs from, its host, and the teammates who can push there.
 - **Release pipeline**: the project's GitHub repository, its release workflow, and the PyPI project `ildan-memforge` that users install from.
 
-Control IDs in the diagrams (`SC-01` to `SC-44`) refer to the control table in section 6 of the [architecture overview](overview.md#6-security-controls-summary). Notes with a red border mark the main risks that remain at a component.
+Control IDs in the diagrams (`SC-01` to `SC-44`) refer to the control table in section 6 of the [architecture overview](overview.md#6-security-controls-summary). The table also holds `SC-45` to `SC-55`, which cover the 2.0 operations described under "What 2.0 adds" below and are not drawn in the diagrams. Notes with a red border mark the main risks that remain at a component.
 
 ## Diagrams
 
@@ -66,6 +68,32 @@ The life of a memory after it is written. The pre-write gate and `memory-validat
 
 ### 8. Sensitivity and access isolation
 
-How each memory's `sensitivity` and `access` labels decide what reaches each output. That covers `MEMORY.md`, recall output, `AGENTS.md`, an export to an external surface, and a cloud model used by `memory-dedup` or `memory-lint`. Each tool applies its own ceiling or filter, as labelled. The Claude Code recall hook runs `memory-recall` with no sensitivity ceiling, so its output can include descriptions of every tier.
+How each memory's `sensitivity` and `access` labels decide what reaches each output. That covers `MEMORY.md`, recall output, `AGENTS.md`, an export to an external surface, and a cloud model used by `memory-dedup` or `memory-lint`. Each tool applies its own ceiling or filter, as labelled. On a 1.x folder the Claude Code recall hook runs `memory-recall` with no sensitivity ceiling, so its output can include descriptions of every tier; on a 2.0 folder recall and index generation default to an `internal` ceiling. `memforge export` applies its own tier gate (default `public`).
 
 [![Sensitivity and access isolation](diagrams/isolation.svg)](diagrams/isolation.svg)
+
+The diagrams above are the 1.0 drawings and 2.0 leaves that trust model unchanged; this section describes what 2.0 adds in text.
+
+## What 2.0 adds
+
+The eight diagrams show the commit-trust model, which 2.0 leaves unchanged. These flows are new in 2.0 and are described here in text. Control IDs refer to the [architecture overview](overview.md#6-security-controls-summary).
+
+### Migration (`memforge migrate`)
+
+Moves a 1.x folder to 2.0 in one verified commit. Preflight reads only: audit with no BLOCKER under the 1.x rules, the DLP cross-check, no reserved or case-colliding names, no `access_label_conflict`. The build runs in a separate git worktree at the folder's current commit, so the folder's own work tree is not touched. Verification in that worktree needs a 2.0 audit with no BLOCKER, OKF conformance, every link resolving, an unchanged memory count, the same recall uids under the default ceiling, and both label forms on every memory. The worktree commits `memforge: migrate 2.0`, signed when the store has a signing configuration. On a failed build or verification it is discarded and the folder is unchanged. The swap holds the write lock, confirms the branch still points at the build's starting commit and runs `git merge --ff-only`, which refuses to overwrite uncommitted changes. If the branch moved or the merge refused, the build is discarded and retried after the next write. The record step tags the commit before the migration `memforge-pre-2.0`, writes a counts-only summary and the link mapping to local files that are never committed, and starts a 24-hour notice on stderr for interactive commands (SC-45). The residual is a program outside MemForge that writes a touched path during git's own checkout, because it cannot hold the write lock.
+
+### Automatic trigger
+
+After a successful write by `memory-index-gen`, `memforge-resolve`, `memforge okf-project` (2.0 folders only) or `memory-watch`, the migration runs on its own when `migrate.auto` is `true` or absent, the store has no git remote and no signer list, and preflight passes. It never raises into the writer and prints only to stderr. After three failed attempts it waits for ten minutes without a write. A store with a remote or a signer list migrates only when the operator runs `memforge migrate --confirm-clients-upgraded` (SC-46).
+
+### Revert (`memforge migrate --revert`)
+
+The same build, verify and swap steps in the other direction. Every memory, including those written after the migration, returns to the 1.0 form; deprecated memories move into `archive/`; `.archive/` is renamed back to `archive/`; generated `index.md` files are removed; links are restored from the mapping while it is under 30 days old and only when they point into `archive/` or are `mem:` URIs; `spec_version` returns to the value in the `memforge-pre-2.0` commit; `migrate.auto` is set to `false`; and the commit is `memforge: migrate 1.x` (SC-47).
+
+### Export (`memforge export --okf`) and check (`memforge okf-check`)
+
+Builds a separate OKF bundle for sharing, the only supported way to send memory content beyond the machine. A memory is included only when its sensitivity is within the tier (default `public`; `internal` needs `--to-own-tools`), its access is absent or `public` or `internal`, and it passes the DLP scan and label cross-check on its exact bytes together with every live member of its decision topic. Only an allowlist of keys is copied. Every uid-form token that does not belong to an exported memory, and every multi-part file stem, decision topic and topic alias of anything left out, becomes `[withheld]` (one-word stems and free-text names are not matched), and links to anything left out become their label text. The destination must be a new or empty folder, not inside the source, a default store, a folder that holds a store, or a git work tree unless `--into-git` is given. The bytes written are scanned again and the output is removed on any failure; messages carry counts and reason codes and name no memory (SC-48, SC-49). `memforge okf-check` runs the OKF conformance and root index check on any folder, and the leak check on an export (SC-50). The guarantee rests on labels: a memory more sensitive than its label can be exported.
+
+### Writing and indexing a 2.0 folder
+
+Writers that support 2.0 hold the folder write lock and render canonical form. `memforge okf-project` is the canonical writer: it probe-renders every target before writing, repairs projection drift, restores dropped `x-memforge-` keys, and never writes `index.md`, `log.md`, `MEMORY.md` or anything under `archive/` or `.archive/`. `memory-index-gen` writes every `index.md` and reports a missing, differing or stale one under `--check` (SC-51). Tools that do not write 2.0 yet (`memory-rollup create` and `undo`, `memory-promote`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade`, `memory-audit --add-defaults`) refuse a 2.0 folder with exit 2 (SC-52). The spec's 1.x recognition release refuses writes to a 2.0 folder; plain 1.0.0 does not recognize one.

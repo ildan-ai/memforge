@@ -6,7 +6,7 @@ Read the [Implementation status](#implementation-status) and the [limits](#what-
 
 ## Implementation status
 
-This guide describes what the 1.0 package does.
+This guide describes what the package does. Commit trust is the model introduced in 1.0, and 2.0 leaves it unchanged. A 2.0 store is an OKF bundle (see [Migrating to 2.0](./migrating-to-2.0.md)); a store that has a git remote or a signer list migrates only when you run `memforge migrate --confirm-clients-upgraded`, so upgrade every machine that syncs it first.
 
 **It implements:**
 
