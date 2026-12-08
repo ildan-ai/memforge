@@ -1,5 +1,5 @@
 """Build a 2.0 bundle in a separate git worktree (SPEC.md §"Migration
-operation (v2.0.0+, pending release)", step 2 "Build").
+operation (v2.0.0+)", step 2 "Build").
 
 Every file path is handled as POSIX.  The working tree of the original folder
 is never modified.  The worktree is removed when the context manager exits.

@@ -51,11 +51,12 @@ function Stop-Commit([string]$problem, [string]$hint) {
 
 # .memforge/config.yaml -> memforge: config (Tier 2 BLOCKER per spec).
 # Only the prefix is checked here; memory-audit checks the config-only rule.
+# The two migration subjects are accepted exactly; the migration also changes spec_version.
 if (Test-TouchesExact '.memforge/config.yaml') {
-  if (-not (Test-StartsWith 'memforge: config')) {
+  if (-not ((Test-StartsWith 'memforge: config') -or ($msg -ceq 'memforge: migrate 2.0') -or ($msg -ceq 'memforge: migrate 1.x'))) {
     Stop-Commit `
       ".memforge/config.yaml staged but commit prefix is not 'memforge: config'." `
-      "Per spec: config edits MUST land in 'memforge: config' commits that touch ONLY the config file (memory-audit checks that part)."
+      "Per spec: config edits MUST land in 'memforge: config' commits that touch ONLY the config file (memory-audit checks that part). The migration commits 'memforge: migrate 2.0' and 'memforge: migrate 1.x' may also change it."
   }
 }
 

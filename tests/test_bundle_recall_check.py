@@ -1,6 +1,6 @@
 """Tests for memforge.bundle_recall_check.
 
-SPEC.md section "Migration operation (v2.0.0+, pending release)" step 3
+SPEC.md section "Migration operation (v2.0.0+)" step 3
 (Verify): compares recall uids between an original 1.x folder and a
 migrated 2.0 folder.
 """

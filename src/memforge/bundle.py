@@ -1,4 +1,4 @@
-"""OKF bundle profile (SPEC.md §"OKF bundle profile (v2.0.0+, pending release)").
+"""OKF bundle profile (SPEC.md §"OKF bundle profile (v2.0.0+)").
 
 MemForge 2.0 folders are conformant OKF v0.3 bundles: MemForge keys move
 under an ``x-memforge-`` prefix, an OKF projection is computed on every

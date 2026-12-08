@@ -1,6 +1,6 @@
 """Tests for memforge.bundle_commit.
 
-SPEC.md section "Migration operation (v2.0.0+, pending release)", step 3
+SPEC.md section "Migration operation (v2.0.0+)", step 3
 "Verify" commit sentence.
 """
 
