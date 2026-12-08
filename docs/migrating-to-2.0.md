@@ -32,7 +32,7 @@ OKF tools don't know MemForge's labels. Your store is local data. **Don't point 
 memforge export --okf --to ./my-share            # public memories only
 ```
 
-Export copies only memories within the tier and only a short list of fields. It withholds the ids of everything it leaves out, and checks what it wrote before it finishes.
+Export copies only memories within the tier and only a short list of fields. It withholds the ids of everything it leaves out, and checks what it wrote before it finishes. A public export also runs the deep DLP scan, the one `memory-dlp-scan` runs with its detect-secrets layer, on every memory and on what it wrote, and leaves out a memory it flags. It needs the `dlp` extra: without it the export stops, writes nothing and tells you to run `pip install 'ildan-memforge[dlp]'`. An internal export to your own tools (`--tier internal --to-own-tools`) does not run it.
 
 ## When the migration runs
 
