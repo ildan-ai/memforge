@@ -66,7 +66,7 @@ def test_write_recreates_a_missing_index_and_check_reports_it_first(tmp_path: Pa
     assert rc == 0
     assert out.count("WROTE") >= 2
     for rel in ("index.md", "topic/index.md"):
-        line = next(l for l in out.splitlines() if l.startswith("WROTE") and rel in l)
+        line = next(l for l in out.splitlines() if l.startswith("WROTE") and rel in l.replace("\\", "/"))
         assert "index.md" in line
         assert (two / rel).read_bytes() == before[rel]
     rc, out, _ = _run(two, "check", capsys)
@@ -136,7 +136,7 @@ def test_stale_index_of_a_folder_without_memories_is_removed(tmp_path: Path, cap
     os.unlink(two / "topic" / "inner_h.md")
     rc, out, _ = _run(two, "check", capsys)
     assert rc == 1
-    assert "topic/index.md" in out
+    assert "topic/index.md" in out.replace("\\", "/")
     assert "(index.md stale)" in out
     rc, out, _ = _run(two, "write", capsys)
     assert rc == 0
@@ -193,7 +193,7 @@ def test_1x_folder_gets_no_index_file_and_prints_the_same(tmp_path: Path, capsys
     rc = index_gen.process(one, "print")
     assert rc == 0
     printed = capsys.readouterr().out
-    assert (one / "MEMORY.md").read_bytes().decode("utf-8") == printed.replace("\r\n", "\n")
+    assert (one / "MEMORY.md").read_bytes().decode("utf-8").replace("\r\n", "\n") == printed.replace("\r\n", "\n")
     rc, _, _ = _run(one, "check", capsys)
     assert rc == 0
 
