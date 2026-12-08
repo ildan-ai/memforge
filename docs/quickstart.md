@@ -2,7 +2,7 @@
 
 Single-person setup: from a fresh `pip install` to a working memory store, a clean audit and recall. About 5 minutes.
 
-Sharing the store with other people or agents? Add commit trust once the basics work. See [Team setup](./team-bootstrap.md). Coming from an older version? See [Migrating to 1.0](./migrating-to-1.0.md).
+Sharing the store with other people or agents? Add commit trust once the basics work. See [Team setup](./team-bootstrap.md). Coming from an older version? See [Migrating to 2.0](./migrating-to-2.0.md) and [Migrating to 1.0](./migrating-to-1.0.md).
 
 ## Supported platforms
 
@@ -86,6 +86,39 @@ Do not paste only the `.pub` file's content (`ssh-ed25519 AAAA... you@host`). Sy
 Push with `-u` (or set the upstream with `git branch --set-upstream-to`). Without an upstream, `memforge sync` exits 1 with `no_upstream`.
 
 Only `memforge sync` checks anything. Plain `git pull` is not checked.
+
+## Step 4: the 2.0 format (migrate, check, export)
+
+MemForge 2.0 keeps every memory as an Open Knowledge Format (OKF) v0.3 bundle. A store used on one machine (a git repository with a commit, no remote and no signer list) migrates by itself after the next write by `memory-index-gen`, `memforge-resolve` or `memory-watch`. To see what would happen first:
+
+```bash
+memforge migrate --dry-run
+```
+
+To run the migration yourself, or to undo it:
+
+```bash
+memforge migrate
+memforge migrate --revert
+```
+
+A store with a remote or a signer list never migrates on its own. [Migrating to 2.0](./migrating-to-2.0.md) has the steps.
+
+On a 2.0 store, check that it is a conformant OKF bundle, and repair drift between MemForge's own fields and the OKF fields it computes from them:
+
+```bash
+memforge okf-check .
+memforge okf-project .
+```
+
+To share memories, export them. The export carries only public memories unless you say otherwise, and it checks what it wrote before it finishes:
+
+```bash
+memforge export --okf --to ./my-share
+memforge okf-check ./my-share
+```
+
+Don't point a tool that uploads, syncs or publishes bundles at the store itself. The `sensitivity` and `access` labels are metadata MemForge honors, not locks other tools honor.
 
 ## Commit hygiene and the `memforge:` prefixes
 
@@ -223,3 +256,5 @@ For multi-person setup, see [`team-bootstrap.md`](./team-bootstrap.md).
 - **`memforge sync` says `no_pin`**: this is a first sync. Pass `--trust-head <commit>` or `--adopt-local`. See [Team setup](./team-bootstrap.md#troubleshooting).
 - **`memforge sync` says `no_upstream`**: the branch has no upstream. Push with `git push -u origin <branch>`, or run `git branch --set-upstream-to origin/<branch>`, then sync again.
 - **A removed command prints a removal notice**: 1.0 removed the old key-system commands. See [Migrating to 1.0](./migrating-to-1.0.md).
+- **The store stays on the 1.0 format**: `memforge migrate --dry-run` names each reason. A `audit_blocker` means `memory-audit --strict --path .` reports a BLOCKER to fix first. A `shared_store` means the store has a remote or a signer list, so it migrates only by hand.
+- **A tool says it does not write 2.0 yet**: `memory-promote`, `memory-rollup`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store. See [Migrating to 2.0](./migrating-to-2.0.md).

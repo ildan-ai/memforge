@@ -8,16 +8,46 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-07
+
+**Major: every memory store becomes an Open Knowledge Format (OKF) v0.3 bundle. Package 2.0.0 / spec 2.0.0 (was 1.0.0). For most users there is nothing to do: after the next write, a store used on one machine migrates in one verified commit, and one command undoes it. See `docs/migrating-to-2.0.md`.**
+
+Any OKF tool can now read a MemForge store. MemForge's labels (`sensitivity`, `access`) are metadata MemForge honors, not locks other tools honor, so the supported way to share a store is the new export, not pointing a sync or upload tool at it.
+
+### Added
+
+- `memforge migrate`: moves a 1.x store to the 2.0 format. The result is built and verified in a separate git worktree first and applied as a fast-forward that refuses to overwrite files you are changing; if any check fails the store is unchanged. `--dry-run` prints the plan and changes nothing. The commit before the migration is tagged `memforge-pre-2.0`, and a counts-only summary is written to `.memforge/migration-2.0.txt`. A store with a git remote or a signer list migrates only by hand, with `--confirm-clients-upgraded`.
+- `memforge migrate --revert` (and `--revert --dry-run`): converts every memory, including memories written after the migration, back to the 1.x format, moves deprecated memories into `archive/`, restores links from the mapping the migration kept for 30 days, sets `migrate.auto: false` and commits as `memforge: migrate 1.x`.
+- Automatic migration. A store with no git remote and no signer list migrates after `memory-index-gen`, `memforge-resolve` or `memory-watch` writes to it, unless `migrate.auto` is `false`. It never raises into the writer. `memory-index-gen` and `memforge-resolve` name the reason on the error stream when a store stays on 1.x, and for 24 hours after a migration they and `memforge okf-project` print a notice on the error stream. `memory-watch`, hooks and recall print nothing.
+- `memforge export --okf --to <folder>`: builds a separate OKF bundle for sharing. The default tier is `public`; `--tier internal` needs `--to-own-tools`; nothing above `internal` is exported. It copies only an allowlist of fields, replaces the ids and names of anything left out with `[withheld]`, runs the DLP scan, a leak check and an OKF check on the bytes it wrote, and removes the output if any check fails. Messages carry counts and reason codes, never a memory name.
+- `memforge okf-check [folder]`: checks that a store or an export is a conformant OKF bundle, and on an export runs the leak check. Exit 0 ok, 1 problems found, 2 no folder.
+- `memforge okf-project [path...]`: rewrites memories into the canonical 2.0 form and repairs drift between MemForge's `x-memforge-` fields and the OKF fields computed from them.
+- `memory-index-gen` writes an `index.md` in every folder of a 2.0 store, and `--check` reports one that is missing or stale.
+- `memforge migrate`, `export`, `okf-check` and `okf-project` are subcommands of the `memforge` dispatcher. There are no new console scripts.
+
 ### Changed
 
-- Spec 2.0.0 (pending release; no code yet): every MemForge folder becomes an Open Knowledge Format (OKF) v0.3 bundle.
-  - MemForge keys move under the `x-memforge-` prefix, and the OKF fields are computed from them. `sensitivity` and `access` are kept bare as well, so 1.x readers still see labels correctly.
-  - Deprecated memories stay in place, and `archive/` becomes `.archive/`.
-  - Recall and index generation default to an `internal` sensitivity ceiling.
-  - New migration operation: a 1.x folder migrates in one verified commit after the first write following an upgrade, and the revert converts back.
-  - New export operation: the only path for sharing content beyond the operator's own tools, defaulting to the `public` tier.
-  - Tier 2 audit compares meaning, not text.
-  - See `docs/migrating-to-2.0.md`.
+- On a 2.0 store MemForge's own frontmatter keys carry the `x-memforge-` prefix and the OKF fields are computed from them. `sensitivity` and `access` are kept bare as well, so a tool that only knows 1.x still reads the labels correctly.
+- Deprecated memories stay where they are, and `archive/` becomes `.archive/`.
+- Recall and index generation default to an `internal` sensitivity ceiling on a 2.0 store: memories labeled `restricted` or `privileged` are left out unless you pass `--sensitivity-max` or set `recall.sensitivity_max` or `index.sensitivity_max`. A 1.x store keeps its old defaults.
+- The Tier 2 audit compares MemForge values by meaning, not by text, and recognizes the `memforge: migrate 2.0` and `memforge: migrate 1.x` commits.
+- `memforge --help` lists the new subcommands.
+
+### Fixed
+
+- The 1.x audit no longer reports a `replaces` target under `archive/` or `.archive/` as missing. Before, a resolved store that archived its superseded memory, as the spec requires, failed the audit, and so did a store after a revert.
+- The 1.x audit no longer stops with an exception on a memory whose `replaces` or `superseded_by` list holds an entry that is not text (for example `replaces: [[a]]`). Each such entry is a BLOCKER that names the type only. One hostile file no longer hides every other finding.
+
+### Upgrade notes
+
+- A single-machine store (a git repository with a commit, no remote, no signer list) migrates by itself after the next write. `memforge migrate --dry-run` shows the plan first; `migrate.auto: false` in `.memforge/config.yaml` opts out.
+- A shared store never migrates on its own. Upgrade every machine that syncs it to 2.0 or to the 1.0.x release that recognizes 2.0 stores, then run `memforge migrate --confirm-clients-upgraded` on one machine.
+- `memory-promote`, `memory-rollup`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store with a message and change nothing.
+- A program other than MemForge that writes to a memory file during the few seconds git takes to apply the migration could have that write overwritten. MemForge's own writers wait their turn. Run `memforge migrate` yourself while no agent session is open to rule it out.
+
+### Spec compatibility
+
+Spec 1.0.0 to 2.0.0, a major revision. A folder stays in the 1.x form until it migrates, and a 2.0 implementation keeps every 1.x behavior on a 1.x folder, so a store that was well-formed under 1.0.0 stays well-formed. The spec adds the OKF bundle profile, the migration and export operations, and integrity invariants 29 to 31. A 1.x release that conforms to the recognition section reads `spec_version`, refuses writes to a 2.0 folder and still reads the bare labels. Plain 1.0.0 does not recognize the migration commits, so audit a migrated or reverted store with 2.0 or the recognition release.
 
 ## [1.0.0] - 2026-11-20
 

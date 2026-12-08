@@ -53,6 +53,7 @@ from memforge.discovery import (
     write_text_inside,
 )
 from memforge.paths import ARCHIVE_DIRNAMES
+from memforge.cli._after_write import after_write
 from memforge.frontmatter import parse, render
 from memforge.cli._concurrency_audit import (
     _is_valid_slug,
@@ -621,6 +622,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     print(f"resolved '{args.topic}': winner={visible(members[winner_idx][1].get('uid'))}, "
           f"superseded={[visible(fm.get('uid')) for i, (_, fm, _) in enumerate(members) if i != winner_idx]}")
+    if not args.dry_run:
+        after_write(root)
     return 0
 
 

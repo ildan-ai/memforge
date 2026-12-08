@@ -2,7 +2,7 @@
 
 MemForge 2.0 makes every memory store an Open Knowledge Format (OKF) v0.3 bundle. OKF is a vendor-neutral format for knowledge as Markdown files with YAML frontmatter. Any OKF tool can now read your store: readers, MCP servers, graph viewers and agent-memory tools.
 
-**For most users there is nothing to do.** Upgrade the package. The next time MemForge writes to your store, it migrates the store in one verified commit. One command undoes it.
+**For most users there is nothing to do.** Upgrade the package. The next time `memory-index-gen`, `memforge-resolve` or `memory-watch` writes to your store, it migrates the store in one verified commit. One command undoes it.
 
 ## What changes in your files
 
@@ -36,22 +36,25 @@ Export copies only memories within the tier and only a short list of fields. It 
 
 ## When the migration runs
 
-The migration runs on its own after a MemForge write when all of these hold:
+The migration runs on its own after `memory-index-gen`, `memforge-resolve` or `memory-watch` writes to the store, when all of these hold:
 
+- the store is a git repository with at least one commit;
 - the store has no git remote and no signer list, so it's used on one machine only;
 - `migrate.auto` isn't set to `false`;
 - your store passes audit and the DLP check, has no file named `index.md` or `log.md` (OKF reserves both), and has no two files whose names differ only by letter case.
 
-Otherwise the store stays on the 1.0 format and keeps working, and interactive commands tell you why. To see what the migration would do:
+Otherwise the store stays on the 1.0 format and keeps working. `memory-index-gen` and `memforge-resolve` print the reason on the error stream, one line naming a short code, and `memforge migrate --dry-run` shows the whole plan:
 
 ```bash
 memforge migrate --dry-run
 ```
 
+For 24 hours after a migration, `memory-index-gen`, `memforge-resolve` and `memforge okf-project` print `memforge: store migrated to MemForge 2.0 (undo: memforge migrate --revert)` on the error stream. Hooks and recall never print it, so their output stays clean for the programs that read it.
+
 **Shared stores**, meaning those with a remote or a signer list, never migrate on their own:
 
 1. Upgrade every machine that syncs the store to 2.0, or to the 1.0.x release that recognizes 2.0 stores.
-2. On one machine, run `memforge migrate`. The commit is signed like any other.
+2. On one machine, run `memforge migrate --confirm-clients-upgraded`. The flag states that every machine that syncs the store runs 2.0 or the 1.0.x release that recognizes 2.0 stores. Without it the command refuses. The commit is signed when the store has a signing configuration, like any other.
 3. The other machines take it in with `memforge sync`.
 
 ## How it stays safe
@@ -70,6 +73,14 @@ memforge migrate --revert
 This converts every memory back to the 1.0 format, including memories you wrote after migrating. It moves deprecated memories back into `archive/` and restores links. It sets `migrate.auto: false`, so the store doesn't migrate again on the next write.
 
 Use 2.0 or the 1.0.x release to audit a store after a revert. Plain 1.0.0 doesn't recognize the migration commits.
+
+## Check and repair
+
+`memforge okf-check [folder]` checks that a store, or an export, is a conformant OKF bundle. On an export it also runs the leak check. `memforge okf-project [path...]` rewrites memories into the canonical 2.0 form and repairs drift between the `x-memforge-` fields and the OKF fields computed from them. It writes 2.0 stores only.
+
+## Tools that don't write a 2.0 store yet
+
+`memory-promote`, `memory-rollup`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store with a message and change nothing. Run them before the store migrates, or run `memforge migrate --revert` first.
 
 ## Plain 1.0.0 on a 2.0 store
 
