@@ -7,7 +7,7 @@ name: DCO
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
-    branches: [main]
+    branches: [main, "release/**"]
 
 permissions:
   contents: read
