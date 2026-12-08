@@ -132,6 +132,54 @@ def collect_state(target: Path) -> tuple[dict[str, list], dict[str, dict[str, An
     return groups, by_uid
 
 
+def collect_archived_uids(target: Path) -> dict[str, dict[str, Any]]:
+    """Map uid -> frontmatter for memories under an `archive/` or `.archive/` folder of the store.
+
+    Only the uid lookup for `replaces` targets uses this map: an archived memory is never a
+    live group member, so it must not be added to `groups`. Archived files are untrusted input:
+    they are read with the same no-follow, in-root read and the same parser as the live walk,
+    and a file that cannot be read or parsed is skipped (its uid counts as not found).
+    A uid claimed by two archived files under different decision topics is left out.
+    """
+    by_uid: dict[str, dict[str, Any]] = {}
+    conflicted: set[str] = set()
+    generated_skipped = folder_is_2_0(target)
+    for path in sorted(walk_md_files(target)):
+        if path.name == "MEMORY.md":
+            continue
+        try:
+            parts = path.relative_to(target).parts
+        except ValueError:
+            continue
+        if "archive" not in parts and ".archive" not in parts:
+            continue
+        if generated_skipped and is_generated_name(path.name):
+            continue
+        try:
+            text = read_text_no_follow(path, root=target)
+        except (OSError, ValueError):
+            continue
+        if not has_frontmatter(text):
+            continue
+        try:
+            fm, _ = parse(text)
+            if not fm:
+                continue
+            fm = dict(memory_view(fm).fm)
+        except (ValueError, yaml.YAMLError):
+            continue
+        if any(fm.get(k) is not None and not isinstance(fm[k], str) for k in _TEXT_KEYS):
+            continue
+        uid = fm.get("uid")
+        if uid and isinstance(uid, str):
+            seen = by_uid.setdefault(uid, fm)
+            if seen.get("decision_topic") != fm.get("decision_topic"):
+                # Two archived files claim one uid under different topics:
+                # neither is trusted to answer the cross-topic check.
+                conflicted.add(uid)
+    return {uid: fm for uid, fm in by_uid.items() if uid not in conflicted}
+
+
 # ---------- slug validation ----------
 
 
@@ -154,6 +202,7 @@ def tier1_findings(
     target: Path,
     groups: dict[str, list],
     by_uid: dict[str, dict[str, Any]],
+    archived_by_uid: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[Finding]:
     out: list[Finding] = []
 
@@ -209,7 +258,7 @@ def tier1_findings(
 
     # Per-group invariants.
     for topic, members in groups.items():
-        out.extend(_tier1_group_findings(topic, members, by_uid))
+        out.extend(_tier1_group_findings(topic, members, by_uid, archived_by_uid))
 
     # Cross-topic alias mutuality + cycle detection.
     out.extend(_tier1_alias_findings(groups))
@@ -221,6 +270,7 @@ def _tier1_group_findings(
     topic: str,
     members: list,
     by_uid: dict[str, dict[str, Any]],
+    archived_by_uid: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[Finding]:
     out: list[Finding] = []
 
@@ -252,6 +302,13 @@ def _tier1_group_findings(
             ))
             continue
         winner_uid = sb[0]
+        if not isinstance(winner_uid, str):
+            out.append((
+                "BLOCKER",
+                f"{path.name}: superseded_by entry is not a uid string "
+                f"(got {type(winner_uid).__name__})",
+            ))
+            continue
         if winner_uid not in winners_by_uid:
             out.append((
                 "BLOCKER",
@@ -261,6 +318,8 @@ def _tier1_group_findings(
             continue
         # Symmetric: winner's replaces MUST list this UID.
         winner_replaces = winners_by_uid[winner_uid].get("replaces") or []
+        if not isinstance(winner_replaces, list):
+            winner_replaces = []
         my_uid = fm.get("uid")
         if my_uid not in winner_replaces:
             out.append((
@@ -285,7 +344,18 @@ def _tier1_group_findings(
             ))
         my_topic = fm.get("decision_topic")
         for ref_uid in replaces:
+            if not isinstance(ref_uid, str):
+                out.append((
+                    "BLOCKER",
+                    f"{path.name}: replaces entry is not a uid string "
+                    f"(got {type(ref_uid).__name__})",
+                ))
+                continue
             ref_fm = by_uid.get(ref_uid)
+            if ref_fm is None and archived_by_uid:
+                # SPEC "Status": a superseded memory is archived, so a winner's
+                # `replaces` target is expected there. It is not dangling.
+                ref_fm = archived_by_uid.get(ref_uid)
             if ref_fm is None:
                 out.append((
                     "BLOCKER",
@@ -356,6 +426,8 @@ def _tier1_alias_findings(groups: dict[str, list]) -> list[Finding]:
                 ))
                 continue
             other_aliases = other_anchor.get("topic_aliases") or []
+            if not isinstance(other_aliases, list):
+                other_aliases = []
             if topic in other_aliases:
                 mutual_edges[topic].add(other)
                 mutual_edges[other].add(topic)
@@ -1086,7 +1158,10 @@ def _memory_kinds(
         and not _in_archive(store, origin)
         and before is not None
         and before.get("decision_topic")
-        and before.get("status") not in EXIT_STATUSES
+        and not (
+            isinstance(before.get("status"), str)
+            and before["status"] in EXIT_STATUSES
+        )
     ):
         out.append((
             "BLOCKER", "group member deletion",
@@ -1519,7 +1594,7 @@ def run_concurrency_audit(
     Caller folds these into its own audit report.
     """
     groups, by_uid = collect_state(target)
-    findings: list[Finding] = list(tier1_findings(target, groups, by_uid))
+    findings: list[Finding] = list(tier1_findings(target, groups, by_uid, collect_archived_uids(target)))
     if not skip_tier2:
         findings.extend(tier2_findings(target, audit_window_days=audit_window_days))
 
