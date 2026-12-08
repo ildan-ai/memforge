@@ -179,3 +179,70 @@ def test_privileged_beats_restricted_under_a_restricted_ceiling():
     assert "- [Ctl](ctl.md)" in text
     assert "[Pub]" not in text
     assert "pub.md" not in text
+
+
+# ---------------------------------------------------------------------------
+# Internal helper (reused from test_index_gen_okf_index.py)
+# ---------------------------------------------------------------------------
+
+
+def _run(folder, mode, capsys):
+    from memforge.cli import index_gen
+
+    capsys.readouterr()
+    rc = index_gen.process(folder, mode)
+    out = capsys.readouterr()
+    return rc, out.out, out.err
+
+
+def test_index_gen_leaves_a_tampered_label_out(tmp_path: Path, capsys):
+    """End-to-end: a 2.0 memory whose ``x-memforge-sensitivity`` is edited to a
+    higher label than its bare ``sensitivity`` is not listed in index.md after ``index_gen.process(folder, "write")``.
+
+    Positive control: ``detail_c.md`` (bare ``internal``, prefixed ``internal``)
+    is listed before the edit.  After editing the prefixed key to ``restricted``
+    (keeping the bare ``internal``), the memory disappears from both indexes.
+    """
+    from tests._two_oh import make_pair
+
+    pair = make_pair(tmp_path)
+    two = pair.two
+
+    capsys.readouterr()
+
+    # --- Positive control: original detail_c.md is listed ---
+    rc, _, _ = _run(two, "write", capsys)
+    assert rc == 0
+
+    root_index = (two / "index.md").read_text(encoding="utf-8")
+    assert "[Gamma](detail_c.md)" in root_index
+
+    # --- Tamper: raise x-memforge-sensitivity above bare ---
+    detail_path = two / "detail_c.md"
+    original_bytes = detail_path.read_bytes()
+
+    # The bare key is ``sensitivity: internal``, the prefixed is
+    # ``x-memforge-sensitivity: internal``.  Change the prefixed only.
+    count = original_bytes.count(b"x-memforge-sensitivity: internal")
+    assert count == 1, f"expected exactly one prefixed sensitivity line, found {count}"
+
+    tampered = original_bytes.replace(
+        b"x-memforge-sensitivity: internal",
+        b"x-memforge-sensitivity: restricted",
+    )
+    # Verify the bare sensitivity is untouched.
+    assert b"\nsensitivity: internal\n" in tampered
+    assert b"\nsensitivity: restricted" not in tampered
+
+    detail_path.write_bytes(tampered)
+
+    # --- After write, Gamma must be gone from index and MEMORY.md ---
+    rc, _, _ = _run(two, "write", capsys)
+    assert rc == 0
+
+    root_index = (two / "index.md").read_text(encoding="utf-8")
+    assert "[Gamma](detail_c.md)" not in root_index
+    assert "detail_c.md" not in root_index
+
+    # Other memories are still listed.
+    assert "[Alpha](decision_a.md)" in root_index
