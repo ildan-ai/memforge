@@ -32,6 +32,7 @@ Any OKF tool can now read a MemForge store. MemForge's labels (`sensitivity`, `a
 - Recall and index generation default to an `internal` sensitivity ceiling on a 2.0 store: memories labeled `restricted` or `privileged` are left out unless you pass `--sensitivity-max` or set `recall.sensitivity_max` or `index.sensitivity_max`. A 1.x store keeps its old defaults.
 - The Tier 2 audit compares MemForge values by meaning, not by text, and recognizes the `memforge: migrate 2.0` and `memforge: migrate 1.x` commits.
 - `memforge --help` lists the new subcommands.
+- The Claude Code write gate (`adapters/claude-code/hooks/gate-memory-frontmatter.py`) checks a 2.0-form memory by its resolved values: `x-memforge-name` satisfies the required `name`, and the OKF `title` does not. Before, the gate refused every write of a 2.0-form memory for a missing `name`. A file whose frontmatter cannot be resolved is refused, not passed. 1.x memories are checked exactly as before.
 
 ### Fixed
 

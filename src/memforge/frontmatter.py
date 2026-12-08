@@ -308,6 +308,28 @@ V04_REQUIRED_FIELDS: tuple[str, ...] = (
 NON_DERIVABLE_FIELDS: tuple[str, ...] = ("name", "description", "type")
 
 
+#: The key prefix of a 2.0-form memory. Mirrors memforge.bundle.PREFIX, which this module
+#: cannot import at load time (bundle imports this module); a test pins the two together.
+_TWO_OH_KEY_PREFIX = "x-memforge-"
+
+
+def _resolve_for_required_fields(fm: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Return the mapping the required-field rule reads, and whether it is 2.0-form.
+
+    A 1.0-form mapping is returned as the same object, so 1.x behavior is unchanged
+    down to identity. A 2.0 or mixed-form mapping is resolved through the reader
+    rules (SPEC.md "Reader rules"), so a required 1.0 key is satisfied by its
+    prefixed form. The bare OKF `title` is a projection and never stands in for
+    `name`. Raises whatever the resolver raises; the caller decides.
+    A 1.0-form mapping never imports the 2.0 reader.
+    """
+    if not any(isinstance(key, str) and key.startswith(_TWO_OH_KEY_PREFIX) for key in fm):
+        return fm, False
+    from memforge.bundle_view import memory_view  # local: import cycle
+
+    return dict(memory_view(fm).fm), True
+
+
 def validate_required_fields(
     text: str,
     required: "tuple[str, ...] | list[str]" = NON_DERIVABLE_FIELDS,
@@ -333,6 +355,10 @@ def validate_required_fields(
     Mirrors validate_frontmatter()'s leniency: a file with no recognized
     frontmatter is invariant 1's concern, not this gate's, and returns ok.
 
+    In a 2.0-form memory the rule is applied to the resolved values: a
+    required 1.0 key is satisfied by its `x-memforge-` form, or by its bare OKF key where the spec
+    carries it unchanged (`type`, `description`, `tags`); the OKF `title` never stands in for `name`.
+
     Returns (ok, reason); reason names the offending field on failure.
     """
     ok, why = validate_frontmatter(text)
@@ -344,6 +370,14 @@ def validate_required_fields(
         return True, None
 
     fm, _ = parse(norm)
+
+    try:
+        fm, two_oh = _resolve_for_required_fields(fm)
+    except Exception as exc:  # fail closed: a gate that cannot read the file must not pass it
+        return False, (
+            "frontmatter could not be resolved for the required-field check "
+            f"({type(exc).__name__}); fix the frontmatter and retry"
+        )
 
     for field in required:
         value = fm.get(field)
@@ -362,7 +396,10 @@ def validate_required_fields(
                     "missing required frontmatter field `type` (one of "
                     f"{', '.join(VALID_TYPES)}).{nested}"
                 )
-            return False, f"missing required frontmatter field `{field}`"
+            hint = ""
+            if two_oh and field == "name":
+                hint = " (a 2.0-form memory stores it as `x-memforge-name`)"
+            return False, f"missing required frontmatter field `{field}`{hint}"
 
     declared = fm.get("type")
     if "type" in required and declared not in VALID_TYPES:
