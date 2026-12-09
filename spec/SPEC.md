@@ -157,6 +157,7 @@ A conforming reader MUST accept both a 1.0-form file and a 2.0-form file. When a
    - OKF keys projected;
    - unknown keys preserved;
    - unchanged values not re-serialized (OKF §4).
+   - LF line endings: a 2.0 writer writes LF on every platform, and a reader accepts LF and CRLF.
 2. **YAML.** The writer MUST write YAML 1.2.
    - A value read under 1.0's YAML 1.1 rules is written by its 1.1 meaning. For example, `yes` is written as `true`.
    - `title`, `description` and `tags` are written as quoted strings of their source text.

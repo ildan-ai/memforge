@@ -38,7 +38,7 @@ A mode that is refused because its proofs have not passed is the release gate wo
 ## File-system and output limits
 
 - **Windows: a link swapped in for a file that does not exist yet.** A file cannot be opened relative to a folder handle on Windows, so the check for a link and the open are two steps. On Windows, a link swapped in for a file that does not exist yet, between the check and the open, has its target created empty before the write is refused; nothing is written through it. A link already there is refused before the open. Linux and macOS open the file relative to a folder handle and do not have this gap.
-- **Windows: line endings.** Files are written with the platform's newline, so a file written on Windows ends its lines with CRLF. Every reader accepts LF and CRLF, and `memory-index-gen --check` reads either.
+- **Windows: line endings.** In a 1.x folder, files are written with the platform's newline, so a file written on Windows ends its lines with CRLF. In a 2.0 folder, MemForge writes LF on every platform. Every reader accepts LF and CRLF, including a CRLF checkout of a store, and `memory-index-gen --check` reads either.
 - **`memforge paths` writes folder names as bytes.** Every other command-line tool that prints text from a store shows control characters from file names, frontmatter and quoted text as visible escapes (for example `\x1b`). `memforge paths` writes the default folder names as file-system bytes by design, so scripts get the real name.
 
 ## Removed in 1.0.0
