@@ -74,7 +74,7 @@ GENERATED_HEADER = (
 # recall. S5: single-sourced in memforge.constants alongside audit + validate.
 from memforge.constants import POINTER_LINE_BYTE_CAP  # noqa: E402
 from memforge._terminal import terminal_safe, visible  # noqa: E402
-from memforge.store_version import refuse_writes  # noqa: E402
+from memforge.store_version import notice_if_2_x, refuse_writes  # noqa: E402
 
 
 @dataclass
@@ -1208,6 +1208,8 @@ def main() -> int:
         rc = refuse_writes(folders, "memory-index-gen --write")
         if rc is not None:
             return rc
+    else:
+        notice_if_2_x(folders, f"memory-index-gen --{args.mode}")
 
     rc = 0
     for f in folders:

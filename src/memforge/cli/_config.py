@@ -38,7 +38,7 @@ def _default_spec_version() -> str:
     from the package (not a hardcoded literal) so the default cannot drift
     STALE behind the shipping package (closes config-03).
     """
-    fallback = "1.0.1"
+    fallback = "1.0.2"
     try:
         from importlib.metadata import PackageNotFoundError, version as _pkg_version
 

@@ -30,15 +30,20 @@ from memforge.frontmatter import MAX_FRONTMATTER_BYTES
 
 __all__ = [
     "GENERATED_NAMES",
+    "READ_NOTICE_MARK",
     "StoreRefused",
     "check_writable",
     "is_generated_name",
+    "notice_if_2_x",
     "refuse_writes",
     "require_writable",
     "spec_major",
     "store_config_value",
     "store_is_2_x",
 ]
+
+# The recall hook matches this phrase to forward the notice, so the notice text and the hook move together.
+READ_NOTICE_MARK = "is a MemForge 2.x store"
 
 
 class StoreRefused(OSError):
@@ -327,6 +332,66 @@ def store_is_2_x(folder: str | os.PathLike[str]) -> bool:
     except ValueError:
         return False
     return major is not None and major >= 2
+
+
+def _write_stderr_notice(text: str) -> None:
+    """Write one line to standard error with a single descriptor write, never through the
+    buffered stream. A failed buffered write leaves its bytes in the buffer and the
+    interpreter flushes them again at exit, which fails and turns a notice into a changed
+    exit code (a full pipe nobody drains, a full disk). A failed descriptor write leaves
+    nothing behind, so any OSError is simply dropped. The stream is flushed first so
+    earlier stderr output keeps its order; a stream with no descriptor of its own (a
+    capture object) is written through directly."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.flush()
+    except Exception:
+        pass
+    try:
+        fd = stream.fileno()
+    except Exception:
+        fd = None
+    if fd is None:
+        try:
+            stream.write(text + "\n")
+            stream.flush()
+        except Exception:
+            pass
+        return
+    try:
+        os.write(fd, (text + "\n").encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
+def notice_if_2_x(folders: Iterable[str | os.PathLike[str]], tool: str) -> None:
+    """The read-side counterpart of :func:`refuse_writes`: warn a 1.x reader
+    meeting a 2.x store instead of refusing it.
+
+    The notice goes to standard error only, so standard output and the exit
+    code stay exactly what the read produced. One line is printed per distinct
+    folder. The whole body is guarded so a reader keeps working on a store it
+    cannot classify.
+    """
+    try:
+        seen: set[str] = set()
+        for folder in folders:
+            key = os.path.abspath(os.fspath(folder))
+            if key in seen:
+                continue
+            seen.add(key)
+            if store_is_2_x(folder):
+                from memforge import __version__
+
+                _write_stderr_notice(
+                    f"{tool}: {visible(folder)} {READ_NOTICE_MARK}; this MemForge {__version__} "
+                    "does not read all of its format, so what it returns may be empty or "
+                    "incomplete. Upgrade MemForge (pip install --upgrade ildan-memforge)."
+                )
+    except Exception:
+        return None
 
 
 GENERATED_NAMES: frozenset[str] = frozenset({"index.md", "log.md"})

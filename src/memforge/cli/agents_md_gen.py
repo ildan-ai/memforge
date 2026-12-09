@@ -62,6 +62,7 @@ from memforge.discovery import (
 )
 from memforge.paths import default_memory_paths
 from memforge._terminal import terminal_safe, visible
+from memforge.store_version import notice_if_2_x
 
 SENSITIVITY_LEVELS = ["public", "internal", "restricted", "privileged"]
 SENSITIVITY_RANK = {s: i for i, s in enumerate(SENSITIVITY_LEVELS)}
@@ -490,6 +491,7 @@ def main():
     per_cwd_folders, global_folders, layout_defined = split_store_folders(
         default_memory_paths(repo), home
     )
+    notice_if_2_x([*per_cwd_folders, *global_folders], "agents-md-gen")
     repo_claude_md_path = args.cwd / "CLAUDE.md"
     target = args.cwd / "AGENTS.md"
 

@@ -30,6 +30,7 @@ from typing import Optional
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import access_error, read_text_no_follow, walk_md_files
 from memforge.frontmatter import parse as _mf_parse  # noqa: E402
+from memforge.store_version import notice_if_2_x  # noqa: E402
 
 try:
     import yaml  # type: ignore
@@ -312,6 +313,8 @@ def main() -> int:
     if not folders:
         sys.stderr.write("error: no folders specified and no defaults found\n")
         return 2
+
+    notice_if_2_x(folders, "memory-audit-deep")
 
     memforge_root = Path(args.memforge_root).resolve() if args.memforge_root else None
     taxonomy = load_taxonomy(memforge_root)

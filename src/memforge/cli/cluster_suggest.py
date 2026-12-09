@@ -23,6 +23,7 @@ from typing import Optional
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import access_error, read_text_no_follow  # noqa: E402
 from memforge.frontmatter import parse as _mf_parse  # noqa: E402
+from memforge.store_version import notice_if_2_x  # noqa: E402
 
 
 # Max score contribution from the other-tag Jaccard component (score_pair).
@@ -333,6 +334,8 @@ def main() -> int:
     if not folders:
         sys.stderr.write("error: no folders specified and no defaults found\n")
         return 2
+
+    notice_if_2_x(folders, "memory-cluster-suggest")
 
     rc = 0
     for folder in folders:

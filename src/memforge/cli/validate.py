@@ -47,6 +47,7 @@ from memforge.constants import (
 )
 from memforge.discovery import access_error, read_text_no_follow, walk_md_files
 from memforge.frontmatter import parse, validate_frontmatter
+from memforge.store_version import notice_if_2_x
 
 
 # Required v0.4 frontmatter fields on a memory file (not the MEMORY.md index or
@@ -279,6 +280,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     missing += not_a_folder
 
     targets = _iter_target_files(args.path, args.files)
+    # The folder each file was found in; for a file named on the command line, the folder that holds it
+    # (the store's config is found by walking up from there).
+    notice_if_2_x(sorted({root if root is not None else t.parent for t, root in targets}), "memory-validate")
 
     all_findings: list[Finding] = []
     for t, root in targets:

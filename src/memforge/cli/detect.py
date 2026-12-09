@@ -37,6 +37,7 @@ from memforge.cli._llm_dispatch import is_local_dispatcher
 from memforge.cli.audit import audit_target
 from memforge.discovery import access_error, read_text_no_follow, walk_md_files
 from memforge.paths import default_memory_paths
+from memforge.store_version import notice_if_2_x
 
 
 # ---------- queue file location ----------
@@ -606,6 +607,8 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         print("No memory folders found. Pass --path to specify one.")
         return 0
+
+    notice_if_2_x(targets, "memforge-detect")
 
     # Resolve dispatcher; enforce local-only policy.
     dispatcher: Optional[str] = (
