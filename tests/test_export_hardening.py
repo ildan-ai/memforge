@@ -18,8 +18,10 @@ from memforge import frontmatter as fm_mod
 from memforge.export import (
     MAX_BRACKETS,
     UID_FORM,
+    WITHHELD,
     ExportError,
     Names,
+    _decode_with_map,
     _leak_spans,
     _name_pattern,
     convert_links,
@@ -118,18 +120,96 @@ def test_leak_spans_matches_naive_filter() -> None:
 
 
 def test_redact_scales() -> None:
-    text = "mem-2026-01-01-aa baz-qux foo-bar " * 20000
+    unit = "mem-2026-01-01-aa baz-qux foo-bar "
     names = Names(
         included_uids=frozenset({"mem-2026-01-01-aa"}),
         included_names=frozenset({"foo-bar"}),
         excluded_names=frozenset({"baz-qux"}),
     )
-    t0 = time.monotonic()
-    out = redact(text, names)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 8.0, f"redact took {elapsed:.2f}s"
+    small_reps = 2500
+    factor = 8
+    small_text = unit * small_reps
+    big_text = unit * (small_reps * factor)
+
+    # Interleave the two sizes so a load spike hits both, and keep the best
+    # of each so a single slow run does not decide the result.
+    t_small = float("inf")
+    t_big = float("inf")
+    for _ in range(5):
+        t0 = time.perf_counter()
+        redact(small_text, names)
+        t_small = min(t_small, time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        redact(big_text, names)
+        t_big = min(t_big, time.perf_counter() - t0)
+    # Linear growth gives a ratio near `factor`; quadratic gives
+    # `factor * factor`. Half of quadratic leaves room for noise while
+    # still failing on super-linear behavior, whatever the machine speed.
+    ratio = t_big / max(t_small, 1e-4)
+    assert ratio < factor * factor / 2, (
+        f"redact grew {ratio:.1f}x for {factor}x input "
+        f"({t_small:.3f}s -> {t_big:.3f}s)"
+    )
+    out = redact(big_text, names)
     assert "[withheld]" in out
     assert "baz-qux" not in out
+
+
+def _redact_reference(text: str, names: Names) -> str:
+    """The earlier right-to-left replacement, kept as the oracle."""
+    decoded, spans = _decode_with_map(text)
+    leak_spans = _leak_spans(decoded, names)
+    if not leak_spans:
+        return text
+    ranges = []
+    for start, end in leak_spans:
+        orig_start = min(spans[i][0] for i in range(start, end))
+        orig_end = max(spans[i][1] for i in range(start, end))
+        ranges.append((orig_start, orig_end))
+    ranges.sort()
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    out = text
+    for start, end in reversed(merged):
+        out = out[:start] + WITHHELD + out[end:]
+    return out
+
+
+def test_redact_matches_reference_on_varied_inputs() -> None:
+    base = Names(
+        included_uids=frozenset({"mem-2026-01-01-aa"}),
+        excluded_uids=frozenset({"secret/id"}),
+        included_names=frozenset({"foo-bar"}),
+        excluded_names=frozenset({"baz-qux"}),
+    )
+    overlap = Names(excluded_names=frozenset({"baz-qux", "qux-quux"}))
+    cases = [
+        ("", base, False),
+        ("nothing to withhold here", base, False),
+        ("baz-qux", base, True),
+        ("baz-qux and baz-qux", base, True),
+        ("start baz-qux", base, True),
+        ("baz-qux end", base, True),
+        ("secret/idsecret/id", base, True),
+        ("x secret/id secret/id y", base, True),
+        ("baz-qux-quux", overlap, True),
+        ("baz%2Dqux and baz&#45;qux", base, True),
+        ("ÄÖ baz-qux İ BAZ-QUX ẞ tail", base, True),
+        ("日本語 baz-qux 日本語", base, True),
+        ("foo-bar baz-qux foo-bar mem-2026-01-01-aa mem-2026-01-01-bb", base, True),
+        ("mem-2026-01-01-bb", base, True),
+        ("mem-2026-01-01-aa foo-bar", base, False),
+    ]
+    for text, names, leaks in cases:
+        got = redact(text, names)
+        assert got == _redact_reference(text, names), text
+        assert (got != text) is leaks, text
+        if leaks:
+            assert WITHHELD in got, text
 
 
 # ---------------------------------------------------------------------------
