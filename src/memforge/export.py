@@ -360,10 +360,14 @@ def redact(text: str, names: Names) -> str:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
-    out = text
-    for start, end in reversed(merged):
-        out = out[:start] + WITHHELD + out[end:]
-    return out
+    pieces = []
+    pos = 0
+    for start, end in merged:
+        pieces.append(text[pos:start])
+        pieces.append(WITHHELD)
+        pos = end
+    pieces.append(text[pos:])
+    return "".join(pieces)
 
 
 def find_leaks(text: str, names: Names) -> int:
