@@ -2,6 +2,7 @@
 # project policy files need the maintainer's review. See CONTRIBUTING.md.
 /.github/              @mike-ildan
 /pyproject.toml        @mike-ildan
+/setup.py              @mike-ildan
 /spec/                 @mike-ildan
 /governance/           @mike-ildan
 /LICENSE               @mike-ildan
