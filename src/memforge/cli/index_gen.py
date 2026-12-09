@@ -1366,7 +1366,15 @@ def _process(
     files = [mf for mf in files if mf.refusal is None]
     # A 2.0 folder lists only memories at or below the index ceiling (SPEC
     # "Index ceiling"); a 1.x folder has none, so its output does not change.
-    ceiling = default_sensitivity_ceiling(folder, "index")
+    try:
+        ceiling = default_sensitivity_ceiling(folder, "index")
+    except FolderFormatError as exc:
+        # A marker that cannot be read leaves the format, and so the ceiling,
+        # unknown: refuse with nothing printed or written, as a writer does
+        # (SPEC "Recognition").
+        shown = _LINE_CONTROL_CHARS.sub(" ", str(folder))
+        sys.stderr.write(f"error: {shown}: {visible(exc)}; MEMORY.md not built\n")
+        return 1
     files = [mf for mf in files if _ceiling_ok(mf.raw_frontmatter.get("sensitivity"), ceiling)]
     if viewer_tier is not None or viewer_teams:
         files = apply_rbac_filter(files, viewer_tier, viewer_teams or [])

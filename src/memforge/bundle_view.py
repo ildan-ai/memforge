@@ -9,6 +9,7 @@ resolved through :func:`memforge.bundle.read_memory`, the one place reader rules
 from __future__ import annotations
 
 import posixpath
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,61 @@ class View:
 def is_2_0_form(fm: Mapping[str, Any]) -> bool:
     """True iff any key carries the ``x-memforge-`` prefix."""
     return any(isinstance(key, str) and key.startswith(PREFIX) for key in fm)
+
+
+_FRONTMATTER_HEAD = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)(?:\r?\n---[ \t]*(?:\r?\n|\Z)|\Z)", re.DOTALL)
+
+
+def folder_holds_2_0_form(folder: Path) -> bool:
+    """True iff a memory file under ``folder`` carries an ``x-memforge-`` frontmatter
+    key in any YAML spelling.
+
+    A reader uses this to notice a folder written in 2.0 form whose version
+    marker was lost or rolled back, so that it keeps the 2.0 default ceiling.
+
+    A file whose frontmatter names the prefix but does not parse counts as
+    evidence (fail closed); a file that cannot be read does not, so a genuine
+    1.x store keeps 1.0 behavior. The prefix appearing in a
+    value or in the body does not count. Archive folders, ``MEMORY.md`` and
+    symlinks are not read.
+    """
+    from memforge.discovery import read_bytes_no_follow, walk_memory_files
+    from memforge.frontmatter import MAX_FRONTMATTER_BYTES
+    from memforge.frontmatter import parse as parse_frontmatter
+
+    base = Path(folder)
+    for path in walk_memory_files(base):
+        try:
+            data = read_bytes_no_follow(path, limit=MAX_FRONTMATTER_BYTES, root=base)
+        except OSError:
+            # An unreadable file shows nothing about its form and cannot be surfaced by
+            # a reader either; the tools report it themselves. It is no evidence.
+            continue
+        text = data.decode("utf-8", errors="replace")
+        head = _FRONTMATTER_HEAD.match(text)
+        if head is None:
+            continue
+        block = head.group(1)
+        # Only a double-quoted scalar can spell the prefix with an escape, and an escape
+        # needs a backslash: parse every block that names the prefix or holds one.
+        if PREFIX not in block and "\\" not in block:
+            continue
+        # The prefix, or a backslash that could spell it, is in the frontmatter: a parsed
+        # mapping must carry the prefix as a key (an indented, quoted, escaped or
+        # flow-style key counts; a value that mentions it does not). A block that names
+        # the prefix but does not parse to a mapping cannot be ruled out; one that
+        # only holds a backslash and does not parse is not read as a memory, so it
+        # is no evidence.
+        names_prefix = PREFIX in block
+        try:
+            fm, _body = parse_frontmatter(text)
+        except Exception:
+            if names_prefix:
+                return True
+            continue
+        if is_2_0_form(fm) or (not fm and names_prefix):
+            return True
+    return False
 
 
 def memory_view(

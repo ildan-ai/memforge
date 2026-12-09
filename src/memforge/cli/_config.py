@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from memforge.discovery import access_error, folder_is_2_0
+from memforge._terminal import visible
+from memforge.discovery import access_error
 
 try:
     import yaml  # type: ignore
@@ -206,13 +207,29 @@ def default_sensitivity_ceiling(folder: Path, section: str) -> Optional[str]:
     """The default sensitivity ceiling for ``folder``, or None when it has none.
 
     A 2.0 folder defaults to ``internal``, configurable as
-    ``<section>.sensitivity_max`` (``section`` is ``index`` or ``recall``). A 1.x
-    folder has no default ceiling, so its output does not change. A configured
-    value that is not a tier name is not trusted: it warns on stderr and the
-    ceiling falls back to ``internal``.
+    ``<section>.sensitivity_max`` (``section`` is ``index`` or ``recall``). A
+    folder whose marker says 1.x, or that has no marker, and that holds no
+    2.0-form file has no default ceiling, so its output does not change. A
+    folder whose marker is not 2.x but that holds a 2.0-form file keeps
+    ``internal`` and ignores any configured value (the config is what was lost
+    or rolled back). An unreadable, unparseable or looped config raises
+    :class:`memforge.bundle_migrate.FolderFormatError`, which propagates so the
+    caller refuses. A configured value that is not a tier name is not trusted:
+    it warns on stderr and the ceiling falls back to ``internal``.
     """
-    if not folder_is_2_0(folder):
-        return None
+    from memforge.bundle_view import folder_holds_2_0_form
+    from memforge.discovery import folder_form
+
+    if folder_form(folder) != "2.0":
+        if not folder_holds_2_0_form(Path(folder)):
+            return None
+        import sys as _sys
+
+        _sys.stderr.write(
+            f"warning: {visible(folder)}: the version marker is not 2.x but the folder holds 2.0-form files; "
+            f"applying the default {section} ceiling 'internal'\n"
+        )
+        return "internal"
     cfg = load_config(Path(folder))
     sub = cfg.get(section)
     value = sub.get("sensitivity_max") if isinstance(sub, dict) else None
