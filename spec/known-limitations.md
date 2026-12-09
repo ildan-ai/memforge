@@ -1,6 +1,6 @@
 # MemForge known limitations
 
-**Status:** Living document. It covers spec v1.0.0 and reference package 1.0.0. Each release updates it.
+**Status:** Living document. It covers spec v2.0.0 and reference package 2.0.0. Each release updates it.
 
 ## Why this document exists
 
@@ -40,6 +40,15 @@ A mode that is refused because its proofs have not passed is the release gate wo
 - **Windows: a link swapped in for a file that does not exist yet.** A file cannot be opened relative to a folder handle on Windows, so the check for a link and the open are two steps. On Windows, a link swapped in for a file that does not exist yet, between the check and the open, has its target created empty before the write is refused; nothing is written through it. A link already there is refused before the open. Linux and macOS open the file relative to a folder handle and do not have this gap.
 - **Windows: line endings.** In a 1.x folder, files are written with the platform's newline, so a file written on Windows ends its lines with CRLF. In a 2.0 folder, MemForge writes LF on every platform. Every reader accepts LF and CRLF, including a CRLF checkout of a store, and `memory-index-gen --check` reads either.
 - **`memforge paths` writes folder names as bytes.** Every other command-line tool that prints text from a store shows control characters from file names, frontmatter and quoted text as visible escapes (for example `\x1b`). `memforge paths` writes the default folder names as file-system bytes by design, so scripts get the real name.
+
+## Labels, export and the label audit (2.0)
+
+Labels are metadata that MemForge's own operations honor (recall, index generation, export and cloud dispatch). They do not stop a local program from reading a file. `memforge export --okf` and the Tier 2 audit add checks around them, with these edges (see `SPEC.md` "Label changes" and its Limits note).
+
+- **A plain public copy is not paired with the original.** A copy of a restricted memory's text, added as a new memory, is a new memory and its label is its author's declaration. The check does not pair it with the original while the original is still in the store. Deleting the original afterwards does not change that: whether the copy is flagged then depends on the order in which the audit walks the history, so do not rely on it.
+- **Short and rewritten bodies are not paired.** A body (the text after the frontmatter) shorter than 40 characters is not compared with earlier versions. Neither is a body rewritten below the 50 percent similarity bar (paraphrased, translated or padded), a body past the first 20000 characters, or a memory beyond the 5000 versions the check remembers.
+- **A repository writer can waive a lowering,** and a lowering that is not committed is not seen. History git cannot show (a shallow clone, or history that was rewritten or replaced) is not seen either; export stops on a shallow clone.
+- **A detect-secrets program committed in a linked repository can still run.** When a tool is given a memory folder reached through a link, and the repository the link was written through holds a detect-secrets program, that program runs if its folder is on `PATH`. The lookup refuses a program inside the repository that holds the folder's real location, not the one the link was written through. A repository folder you do not trust is unsafe on `PATH` anyway, because it runs your other tools too.
 
 ## Removed in 1.0.0
 
