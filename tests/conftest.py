@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -43,3 +44,26 @@ def memory_dedup_module():
     """The dedup CLI module (memforge.cli.dedup)."""
     from memforge.cli import dedup
     return dedup
+
+
+@pytest.fixture(autouse=True)
+def _no_environment_scripts_folder(request, tmp_path_factory, monkeypatch):
+    """Point sysconfig's scripts folder at an empty folder so a detect-secrets
+    installed in the test interpreter's environment never wins over the stand-in
+    a test puts on PATH, and keep the real scripts folder at the end of PATH so
+    the suite does not depend on how the caller set PATH. Tests of the
+    environment lookup patch these themselves."""
+    import sysconfig
+
+    empty = tmp_path_factory.mktemp("no-scripts")
+    original = sysconfig.get_path
+    real_scripts = original("scripts")
+    if real_scripts and os.path.isabs(real_scripts):
+        monkeypatch.setenv("PATH", os.environ.get("PATH", os.defpath) + os.pathsep + real_scripts)
+
+    def get_path(name, *args, **kwargs):
+        if name == "scripts":
+            return str(empty)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(sysconfig, "get_path", get_path)
