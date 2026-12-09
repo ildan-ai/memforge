@@ -6,7 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "ildan-memforge"
 version = "2.0.0"
 description = "MemForge: portable, agent-neutral persistent memory for coding agents (ILDAN)."
-readme = "README.md"
+# The long description is the README with its relative links pinned to the
+# release tag; setup.py supplies it.
+dynamic = ["readme"]
 license = { text = "Apache-2.0" }
 authors = [
     { name = "ILDAN" },
@@ -43,6 +45,11 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/ildan-ai/memforge"
 Issues = "https://github.com/ildan-ai/memforge/issues"
+# Branch links stay valid for every release; the long description's links are
+# the ones pinned to the tag.
+Documentation = "https://github.com/ildan-ai/memforge/tree/main/docs"
+Changelog = "https://github.com/ildan-ai/memforge/blob/main/CHANGELOG.md"
+Source = "https://github.com/ildan-ai/memforge"
 
 [project.scripts]
 memforge = "memforge.cli._dispatch:main"
