@@ -8,7 +8,7 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-07
+## [2.0.0] - 2026-12-09
 
 **Major: every memory store becomes an Open Knowledge Format (OKF) v0.3 bundle. Package 2.0.0 / spec 2.0.0 (was 1.0.0). For most users there is nothing to do: after the next write, a store used on one machine migrates in one verified commit, and one command undoes it. See `docs/migrating-to-2.0.md`.**
 
@@ -51,6 +51,18 @@ Any OKF tool can now read a MemForge store. MemForge's labels (`sensitivity`, `a
 ### Spec compatibility
 
 Spec 1.0.0 to 2.0.0, a major revision. A folder stays in the 1.x form until it migrates, and a 2.0 implementation keeps every 1.x behavior on a 1.x folder, so a store that was well-formed under 1.0.0 stays well-formed. The spec adds the OKF bundle profile, the migration and export operations, and integrity invariants 29 to 31. A 1.x release that conforms to the recognition section reads `spec_version`, refuses writes to a 2.0 folder and still reads the bare labels. Plain 1.0.0 does not recognize the migration commits, so audit a migrated or reverted store with 2.0 or the recognition release.
+
+### Pre-ship review
+
+Four gates ran in rounds before the tag: a QA run from the built wheel, a hands-on red team, a docs check and a scrub. The third round found real problems in the label audit and the deep DLP lookup. They were fixed before this release, not carried. Round 4 found one more shape in the label audit, which was fixed too, and round 5 covers the fixed tree. The QA and red team lines below describe round 3 and the round 4 finding; the last result line gives round 5.
+
+- **QA.** The full suite passed on the installed wheel with the source folder removed, on macOS (Python 3.10, 3.12 and 3.13), Linux and Windows 11, and an end-to-end run of the real commands passed on all of them. On Windows with a short (8.3) temp folder, a planted secret that only detect-secrets catches was found by `memory-dlp-scan` and left out of a public export.
+- **Red team.** Three rounds of hands-on attacks plus blind reviews from three other model families, each claim run before it was rated. Found and fixed: a merge commit that relabeled a restricted memory public from its second parent; a backdated committer date that hid a lowering from the audit window; a deleted memory re-created under a new uid and path, which was not paired with the old one; a memory whose label was lowered (and reported), then deleted and re-created under a new name, which was judged by the label it had when deleted and is now judged by the label it had before the lowering; a detect-secrets program inside a repository-local virtual environment being run; a link to such a program placed inside the store; and a test suite that depended on the virtual environment being on the search path. The label rule now judges a merge against every parent, walks every reachable commit instead of a date window, and pairs a re-created memory with a deleted one by body similarity.
+- **Also fixed since the first review.** The redaction routine rebuilt the whole string once per leak range, so its run time grew faster than the input; it now builds from slices and joins once, with a growth test and a test that its output equals the old output.
+- **Documented, not fixed.** Anyone who can write the repository can waive a lowering, and a lowering that is not committed is not seen. Both follow from the audit trust boundary in the spec. The label check also cannot see a plain public copy of a restricted memory's text added as a new memory while the original stays in the store, or a copy rewritten past the similarity bar (see `docs/migrating-to-2.0.md`). Deleting the original afterwards does not change that: whether such a copy is flagged then depends on the order in which the audit walks the history, so do not rely on it. A memory body shorter than 40 characters is not paired with an earlier version. A detect-secrets program committed in the repository a linked memory folder was reached through still runs when that repository's folder is on `PATH`. Both are listed in `spec/known-limitations.md`.
+- **Docs and scrub.** 57 of 58 documented command rows pass; the one that does not is the no-commit Tier 2 skipped warning, which is expected. The scrub found two BLOCKER lines, both upstream example paths in the vendored OKF spec (see the release commit for the waiver), and no secrets.
+- **Rounds 4 and 5.** Round 4 found that a memory whose label was lowered, then deleted and re-created under a new name, was still exported; that is fixed, and round 5 reran the full suites on macOS (Python 3.10, 3.12 and 3.13), Linux and Windows 11, the label attacks, and a blind review by other model families, with no open finding at medium or above.
+- **Not proven.** The blind reviews from the other model families were not repeated hands-on, and Python 3.11 was not in the QA set.
 
 ## [1.0.0] - 2026-11-20
 
