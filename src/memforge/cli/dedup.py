@@ -34,6 +34,7 @@ from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside  # noqa: E402
 from memforge.discovery import access_error, read_text_no_follow  # noqa: E402
 from memforge.frontmatter import parse  # noqa: E402
+from memforge.store_version import notice_if_2_x  # noqa: E402
 
 
 def _default_path() -> Path:
@@ -248,6 +249,8 @@ content. See SPEC.md §sensitivity-and-redaction.
     if not os.path.isdir(target):
         sys.stderr.write(f"error: path not a directory: {target}\n")
         return 2
+
+    notice_if_2_x([target], "memory-dedup")
 
     try:
         dispatcher = (args.dispatcher or os.environ.get("MEMORY_DEDUP_DISPATCHER")

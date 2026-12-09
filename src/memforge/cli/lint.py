@@ -56,6 +56,7 @@ from memforge.recall import (
     load_synonyms,
 )
 from memforge.cli._llm_dispatch import is_local_dispatcher
+from memforge.store_version import notice_if_2_x
 
 
 LONG_BODY_CHARS = 1500          # index-tier body over this -> suggest rollup/detail
@@ -527,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
     if not targets:
         sys.stderr.write("error: no memory folders found; pass --path\n")
         return 2
+
+    notice_if_2_x(targets, "memory-lint")
 
     reports: list[dict[str, Any]] = []
     total_weak = 0

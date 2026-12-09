@@ -29,17 +29,37 @@
 # prompt (spec v0.6.0 §"Recall operation", post-condition 7). A subprocess
 # timeout bounds latency. This is a Python hook (not bash) so it is portable to
 # Windows and avoids shell-parsing fragility.
+#
+# When the reader meets a store that MemForge 2.0 owns it prints one notice line on stderr; this hook
+# forwards that one line to its own stderr, once per session, and changes nothing on stdout.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 MAX_PROMPT_BYTES = 65536  # cap the prompt handed to the reader (DoS guard)
 RECALL_TIMEOUT_SECONDS = 3
+
+# The phrase memory-recall puts in its 2.x-store notice (memforge.store_version.READ_NOTICE_MARK).
+# The hook does not import memforge, so it matches the text.
+UPGRADE_NOTICE_MARK = "is a MemForge 2.x store"
+
+# The whole shape of the reader's notice, not just the phrase: another stderr line of the reader
+# (a warning that echoes a store folder named with the phrase) must not pass as the notice. The fixed
+# tool prefix and the fixed tail are anchored; only the folder and the version vary.
+UPGRADE_NOTICE_RE = re.compile(
+    r"memory-recall: (?!internal error)(?P<folder>.+) " + re.escape(UPGRADE_NOTICE_MARK)
+    + r"; this MemForge (?P<version>[0-9A-Za-z.+-]+) does not read all of its format, "
+    r"so what it returns may be empty or incomplete\. "
+    r"Upgrade MemForge \(pip install --upgrade ildan-memforge\)\."
+)
 
 
 NOT_FOUND = "no memory-recall on an absolute PATH entry"
@@ -234,6 +254,66 @@ def _recall_program_without_memforge() -> str:
     raise RecallOff(NOT_FOUND)
 
 
+def _first_notice_this_session(session_id: object) -> bool:
+    """True when the upgrade notice has not been forwarded yet in this session.
+
+    A marker file in the temp folder, named from a hash of the session id, records
+    that it was. Any trouble telling (no session id, a temp folder that cannot be
+    written) answers True: showing the notice twice is better than hiding the
+    upgrade direction.
+    """
+    if not isinstance(session_id, str) or not session_id:
+        return True
+    name = "memforge-recall-notice-" + hashlib.sha256(session_id.encode("utf-8", "replace")).hexdigest()[:32]
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.path.join(tempfile.gettempdir(), name), flags, 0o600)
+    except FileExistsError:
+        return False
+    except OSError:
+        return True
+    os.close(fd)
+    return True
+
+
+def _write_stderr_line(line: str) -> None:
+    """Write one line to this hook's stderr with a single descriptor write, never through the
+    buffered stream: a failed buffered write would be flushed again at interpreter exit and
+    change the hook's exit code. Any OSError is dropped."""
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.flush()
+    except Exception:
+        pass
+    try:
+        fd = stream.fileno()
+    except Exception:
+        fd = None
+    if fd is None:
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except Exception:
+            pass
+        return
+    try:
+        os.write(fd, (line + "\n").encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
+def _forward_upgrade_notice(reader_stderr: object, session_id: object) -> None:
+    """Pass the reader's 2.x-store notice (the first matching line only) to this hook's
+    stderr, once per session. Any other line the reader wrote to stderr is not forwarded."""
+    if not isinstance(reader_stderr, str):
+        return
+    lines = [line for line in reader_stderr.splitlines() if UPGRADE_NOTICE_RE.fullmatch(line)]
+    if lines and _first_notice_this_session(session_id):
+        _write_stderr_line(lines[0])
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -258,6 +338,7 @@ def main() -> int:
         )
         if result.stdout:
             sys.stdout.write(result.stdout)
+        _forward_upgrade_notice(result.stderr, payload.get("session_id"))
     except FileNotFoundError:
         pass  # memforge / memory-recall not installed -> nothing to do
     except Exception:

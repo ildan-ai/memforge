@@ -8,6 +8,30 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-08
+
+**Patch: a 1.x MemForge that reads a store a newer MemForge owns now says so. Package 1.0.2, spec stays 1.0.0. The standard output and the exit code of every read command are unchanged.**
+
+1.0.1 refused every write to a store that MemForge 2.0 owns and printed the upgrade direction, but its read commands said nothing: `memory-recall` returned nothing and exited 0. The recognition-release rule in the 2.0 spec says the release prints a message naming the upgrade direction whenever it meets such a folder, so reads print it too.
+
+### Added
+
+- A read command that meets a store whose `spec_version` major is 2 or more prints one line to standard error and carries on. The line names the tool, the folder, the MemForge version and the upgrade command (`pip install --upgrade ildan-memforge`). The commands are `memory-recall` (a query, or `--rebuild`), `memory-index-gen --check` and `--print`, `memory-query`, `memory-lint`, `memory-validate`, `memory-audit-deep`, `memory-cluster-suggest`, `memory-dedup`, `memforge-detect` and `agents-md-gen`. `memory-audit` already printed its own line in 1.0.1. One line is printed per distinct store.
+- A store that is 1.x, has no config, or has a config that cannot be classified gets no notice: a reader keeps reading what it cannot classify and does not claim it is 2.x.
+- The Claude Code recall hook (`adapters/claude-code/hooks/memory_recall_hook.py`) forwards that one line to its own stderr, once per session. The session is tracked by a marker file in the temp folder named from a hash of the session id; when there is no session id or the marker cannot be written, the line is forwarded each time. The hook forwards a reader line only when it matches the notice's whole fixed text (tool prefix, fixed tail), not any line that holds the phrase, so another reader warning that echoes a folder named with the phrase is not forwarded and does not use up the session's one notice. The hook still never fails or delays a prompt.
+- The notice is written to standard error with one direct write on the descriptor, never through the buffered stream. A notice that cannot be written (the consumer of standard error has gone away, descriptor 2 is closed, a pipe nobody drains is full, the disk is full) is dropped: it never goes to standard output and never changes an exit code, because nothing is left in the buffer for the interpreter's exit flush to fail on. Earlier output on standard error is flushed first, so its order is kept. A partial write on a full non-blocking pipe can cut the notice short.
+
+### Fixed
+
+- `memory-dlp-scan` ran the detect-secrets deep layer in a folder named by a Windows short (8.3) path, such as a runner's temp folder. detect-secrets then skipped every file and reported nothing with exit 0, so the deep layer scanned nothing. It now runs in the folder's real path.
+
+### Not changed
+
+- Standard output, exit codes and what a read returns. A 1.x reader still reads a 2.x folder with the bare keys, so it may return nothing or less than 2.0 would; the notice says why.
+- Every writer: refusals and messages are as in 1.0.1.
+- The spec (`spec/VERSION` stays 1.0.0) and the format of every 1.x store.
+- `memory-dlp-scan`, `memory-audit-log` (`verify`, `tail`, `export`), `memory-rollup list`, `memory-link-rewriter check`, `memforge-resolve --dry-run` and `memory-frontmatter-backfill --dry-run` print no notice: they read text patterns, the tool's own ledger or history files, or only preview a write that 1.0.1 already refuses on a 2.x store, and 2.0 does not change what they return.
+
 ## [1.0.1] - 2026-12-07
 
 **Patch: a 1.x MemForge refuses to write a store that a newer MemForge owns, and its audit understands the history a 2.0 migration leaves. Package 1.0.1, spec stays 1.0.0. Nothing changes for a store that is still 1.x.**

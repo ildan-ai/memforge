@@ -30,6 +30,7 @@ from typing import Optional
 from memforge import recall as _recall
 from memforge._terminal import terminal_safe, visible
 from memforge.discovery import SymlinkWriteRefused
+from memforge.store_version import notice_if_2_x
 
 
 def default_paths() -> list[Path]:
@@ -118,6 +119,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         # Build-only refresh needs --rebuild; a plain call with no query does nothing.
         if not query and not args.rebuild:
             return 0
+
+        # A 1.x reader cannot read the keys a 2.x store uses; say so on stderr (stdout and the exit code are unchanged).
+        notice_if_2_x(folders, "memory-recall")
 
         # The index file is a local cache: it is served only when it matches the
         # files now in the folder, and rebuilt otherwise (see current_index).

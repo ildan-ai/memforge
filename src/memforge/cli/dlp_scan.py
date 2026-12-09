@@ -355,6 +355,12 @@ def _detect_secrets_in(program: str, folder: Path, files: list[Path]) -> list[Fi
     """Run detect-secrets in `folder` on `files`, which are relative to it.
     Findings carry the relative paths. Raises _DeepScanFailed when it gives
     no usable report."""
+    # detect-secrets slices realpath(file) by len(getcwd()), so it must run in
+    # the folder's real path: on Windows an 8.3 short-name cwd stays short while
+    # realpath expands it, every file then looks outside the cwd, and the scan
+    # reports nothing with exit 0. Where the kernel already reports the real
+    # path as the working directory (POSIX), nothing changes.
+    real_folder = os.path.realpath(folder)
     try:
         # "--" ends option parsing: a file name that starts with a dash must
         # reach detect-secrets as a path, never as one of its options.
@@ -363,7 +369,7 @@ def _detect_secrets_in(program: str, folder: Path, files: list[Path]) -> list[Fi
             capture_output=True,
             text=True,
             timeout=120,
-            cwd=folder,
+            cwd=real_folder,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise _DeepScanFailed(str(exc)) from exc
