@@ -32,6 +32,7 @@ Per spec (SPEC.md §"Multi-agent concurrency: competing claims"):
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import subprocess
@@ -46,6 +47,7 @@ from memforge._programs import ProgramInFolder, find_program_outside, git_env
 from memforge.bundle import read_memory
 from memforge.bundle_migrate import values_equal_by_meaning
 from memforge.bundle_view import memory_view
+from memforge.cli._config import TIER_ORDER
 from memforge.discovery import (
     folder_is_2_0,
     is_generated_name,
@@ -652,10 +654,137 @@ def _is_waived(sha: str, commit_date: str, kind: str, waivers: WaiverSet) -> boo
     return False
 
 
+class LabelAudit:
+    """What one Tier 2 walk learned about committed label changes, for the
+    export gate. `paths` holds the store-relative, casefolded path and `uids`
+    the uid of every memory with a label finding that no waiver covers;
+    `flagged` holds each such finding as (commit, repository path at that
+    commit). `unevaluated` holds one reason for each part of the history the
+    walk could not judge; it is empty when all of it was judged."""
+
+    def __init__(self) -> None:
+        self.paths: set[str] = set()
+        self.uids: set[str] = set()
+        self.flagged: set[tuple[str, str]] = set()
+        self.unevaluated: list[str] = []
+        self.window_days = 30
+        self.repo: Optional[_Repo] = None
+        self.store: Optional[PurePosixPath] = None
+
+    def holds(self, relpath: str, uid: Any) -> bool:
+        """True when the memory at store-relative `relpath`, with this `uid`,
+        has an open label finding: by its path, by its uid, or because the
+        history of the file, followed through the renames git detects
+        (similarity of at least 50 percent), runs through a flagged
+        (commit, path). A history git cannot follow counts as a hit and is recorded in `unevaluated`."""
+        if relpath.casefold() in self.paths or (isinstance(uid, str) and uid in self.uids):
+            return True
+        if not self.flagged or self.repo is None or self.store is None:
+            return False
+        proc = self.repo.run(
+            "log", "--follow", "-M50%", "--name-status", "-z", "--no-ext-diff",
+            "--format=%x01%H",
+            "--", str(self.store / relpath),
+        )
+        if proc.returncode != 0:
+            self.unevaluated.append("git could not follow the history of a memory file")
+            return True
+        for chunk in proc.stdout.split(b"\x01")[1:]:
+            fields = [os.fsdecode(f) for f in chunk.split(b"\0")]
+            names = [f for f in fields[2:] if f]
+            if names and (fields[0], names[-1]) in self.flagged:
+                return True
+        return False
+
+
+def _not_evaluated(audit: Optional[LabelAudit], reason: str) -> None:
+    if audit is not None:
+        audit.unevaluated.append(reason)
+
+
+def _note_label(audit: LabelAudit, repo: _Repo, store: PurePosixPath, sha: str, path: str) -> None:
+    """Record the memory a label finding names, by path and by uid, so a later
+    move of the file does not hide it."""
+    try:
+        relative = PurePosixPath(path).relative_to(store).as_posix()
+    except ValueError:
+        relative = path
+    audit.paths.add(relative.casefold())
+    fm = _frontmatter_at(repo, sha, path)
+    uid = fm.get("uid") if fm else None
+    if isinstance(uid, str) and uid:
+        audit.uids.add(uid)
+    audit.flagged.add((sha, path))
+    audit.repo = repo
+    audit.store = store
+
+
+def _label_walk(
+    repo: _Repo,
+    store: PurePosixPath,
+    waivers: WaiverSet,
+    waiver_path: str,
+    label_audit: Optional[LabelAudit],
+    out: list[Finding],
+    waived: list[str],
+) -> None:
+    """Judge every commit reachable from HEAD for label changes (SPEC.md
+    §"Label changes"), oldest first, by graph and not by date: a committer
+    date is set by whoever pushes, so it cannot bound the walk. Findings and
+    waivers are reported as `tier2_findings` reports the others."""
+    proc = repo.run("log", "-z", "--topo-order", "--reverse", "--pretty=format:%H%x00%P%x00%cI%x00%s")
+    fields = [os.fsdecode(f) for f in proc.stdout.split(b"\0")] if proc.stdout else []
+    if proc.returncode != 0 or len(fields) % 4:
+        reason = (
+            "Tier 2 label audit SKIPPED: `git log` over the whole history failed or "
+            "printed a line that is not a commit record; label changes were NOT evaluated"
+        )
+        out.append(("WARN", reason))
+        _not_evaluated(label_audit, reason)
+        return
+    graveyard = _Graveyard()
+    for i in range(0, len(fields), 4):
+        sha, parent_text, commit_date, subject = fields[i:i + 4]
+        parents = parent_text.split()
+        if not parents:
+            continue
+        paths = _changed_paths(repo, sha, parents)
+        findings: Optional[list[tuple[str, str, str, str]]] = None
+        if paths is not None:
+            if len(parents) > 1:
+                findings = _merge_label_findings(repo, store, parents, sha, graveyard)
+            else:
+                sides, origin = _memory_sides(repo, store, parents[0], sha, paths)
+                findings = _label_findings(
+                    repo, store, parents[0], sha, paths, sides, origin, graveyard
+                )
+        if paths is None or findings is None:
+            reason = (
+                f"commit {sha[:8]} ({subject!r}): could not list its changed files; "
+                "its label changes were NOT evaluated"
+            )
+            out.append(("WARN", reason))
+            _not_evaluated(label_audit, reason)
+            graveyard.settle(set())
+            continue
+        waivable = waiver_path not in paths
+        reported: set[str] = set()
+        for severity, kind, path, message in findings:
+            if waivable and _is_waived(sha, commit_date, kind, waivers):
+                waived.append(sha[:8])
+                continue
+            reported.add(path)
+            if label_audit is not None:
+                _note_label(label_audit, repo, store, sha, path)
+            out.append((severity, f"commit {sha[:8]} ({subject!r}): {kind} on {path} {message}"))
+        graveyard.settle(reported)
+
+
 def tier2_findings(
     target: Path,
     *,
     audit_window_days: int = 30,
+    label_audit: Optional[LabelAudit] = None,
 ) -> list[Finding]:
     """Walk recent commit history for prefix-violation BLOCKERs.
 
@@ -675,6 +804,11 @@ def tier2_findings(
     visible "N waived" summary (waivers are never silent). Findings on a commit
     that changes the waiver file are never waived.
 
+    When `label_audit` is given, it collects the paths and uids of memories with
+    an unwaived label finding and a reason for every part of the history that
+    was not judged. Label changes are judged over every commit reachable from
+    HEAD, not over the audit window.
+
     Implementation note: this is a best-effort defense-in-depth layer. Tier 1
     is load-bearing. Force-push or shallow-clone scenarios reduce Tier 2
     coverage; the spec acknowledges this as a residual git-layer threat.
@@ -688,6 +822,7 @@ def tier2_findings(
             f"Tier 2 commit-log audit SKIPPED: {problem}; commit-log invariants "
             "were NOT evaluated",
         ))
+        _not_evaluated(label_audit, out[-1][1])
         return out
     repo_top = _git_toplevel(git, target)
     if repo_top is None:
@@ -702,6 +837,7 @@ def tier2_findings(
             "empty, relative or not a folder that holds it); commit-log "
             "invariants were NOT evaluated",
         ))
+        _not_evaluated(label_audit, out[-1][1])
         return out
 
     # Build list of recent commits, their parents and their messages. Fields
@@ -721,6 +857,7 @@ def tier2_findings(
             f"{repo_top} ({type(exc).__name__}); commit-log invariants were "
             "NOT evaluated",
         ))
+        _not_evaluated(label_audit, out[-1][1])
         return out
 
     fields = log_proc.stdout.split("\0") if log_proc.stdout else []
@@ -732,6 +869,7 @@ def tier2_findings(
             f"{repo_top} printed a line that is not a commit record; commit-log "
             "invariants were NOT evaluated",
         ))
+        _not_evaluated(label_audit, out[-1][1])
         return out
 
     store = _store_in_repo(target, repo_top)
@@ -768,6 +906,7 @@ def tier2_findings(
                 f"commit {sha[:8]} ({subject!r}): could not list its changed "
                 "files; its commit-log invariants were NOT evaluated",
             ))
+            _not_evaluated(label_audit, out[-1][1])
             continue
         # A waiver cannot vouch for a commit that wrote the waiver file: the
         # file is the thing under review there.
@@ -786,7 +925,11 @@ def tier2_findings(
             if waivable and _is_waived(sha, commit_date, kind, waivers):
                 waived.append(sha[:8])
                 continue
+            if label_audit is not None and kind in _LABEL_KINDS:
+                _note_label(label_audit, repo, store, sha, path)
             out.append((severity, f"commit {sha[:8]} ({subject!r}): {kind} on {path} {message}"))
+
+    _label_walk(repo, store, waivers, waiver_path, label_audit, out, waived)
 
     if waived:
         uniq = sorted(set(waived))
@@ -1352,6 +1495,404 @@ def _migrate_findings(
     return out
 
 
+_LABEL_KINDS = ("sensitivity lowering", "access label change")
+
+_LABEL_WAIVER_HINT = (
+    "clear a deliberate reclassification by listing this commit in "
+    "`.memforge/audit-waivers.yaml` through a `memforge: waiver` commit"
+)
+
+
+def _label_state(raw: Any) -> tuple[int, Any, bool]:
+    """(sensitivity rank, access label, unreadable) of one raw frontmatter
+    mapping, as the reader rules resolve them in either key form.
+
+    A sensitivity outside the tier vocabulary ranks above the top tier, so a
+    bad old value that becomes a good one is a lowering and a bad new value
+    never is (audit reports it elsewhere). A mapping the reader cannot
+    resolve reads as the top rank and unreadable.
+    """
+    unknown = len(TIER_ORDER)
+    if not isinstance(raw, dict):
+        return (unknown, None, True)
+    try:
+        result = read_memory(dict(raw))
+    except Exception:
+        return (unknown, None, True)
+    label = result.sensitivity
+    rank = TIER_ORDER.index(label) if isinstance(label, str) and label in TIER_ORDER else unknown
+    return (rank, result.access, result.unreadable)
+
+
+def _label_state_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[tuple[int, Any, bool]]:
+    """`_label_state` of `path` at `rev`, or None when the file is absent there."""
+    raw = _raw_frontmatter_at(repo, rev, path)
+    return None if raw is None else _label_state(raw)
+
+
+def _label_changes(before: tuple[int, Any, bool], after: tuple[int, Any, bool]) -> list[str]:
+    """Label kinds that differ from `before` to `after`. Raising a sensitivity
+    is never one. Access labels have no order, so any change is one."""
+    kinds = []
+    if after[0] < before[0]:
+        kinds.append(_LABEL_KINDS[0])
+    if after[2] != before[2] or not _same_config(before[1], after[1]):
+        kinds.append(_LABEL_KINDS[1])
+    return kinds
+
+
+def _rank_name(rank: int) -> str:
+    return TIER_ORDER[rank] if rank < len(TIER_ORDER) else "a value outside the tiers"
+
+
+def _renamed(repo: _Repo, parent: str, sha: str) -> dict[str, str]:
+    """New path -> old path for each rename git's own detection (similarity
+    of at least 50 percent) finds between `parent` and `sha`; empty when git
+    cannot say."""
+    proc = repo.run(
+        "diff-tree", "-r", "-M50%", "--name-status", "-z", "--no-ext-diff", parent, sha
+    )
+    if proc.returncode != 0:
+        return {}
+    fields = [os.fsdecode(f) for f in proc.stdout.split(b"\0")]
+    pairs: dict[str, str] = {}
+    i = 0
+    while i < len(fields):
+        status = fields[i]
+        if status[:1] in ("R", "C"):
+            if i + 2 >= len(fields):
+                break
+            if status[0] == "R":
+                pairs[fields[i + 2]] = fields[i + 1]
+            i += 3
+        else:
+            i += 2
+    return pairs
+
+
+def _label_pairs(
+    repo: _Repo,
+    parent: str,
+    sha: str,
+    sides: dict[str, list[Optional[dict[str, Any]]]],
+    origin: dict[str, str],
+) -> dict[str, str]:
+    """New path -> old path for the memories moved in this commit: by uid
+    first (`origin`), then, for a deleted memory file and an added one that
+    uid pairing left alone, by git's rename detection."""
+    pairs = dict(origin)
+    taken = set(pairs.values())
+    added = {
+        p for p, (before, after) in sides.items()
+        if before is None and after is not None and p not in pairs
+    }
+    gone = {
+        p for p, (before, after) in sides.items()
+        if before is not None and after is None and p not in taken
+    }
+    if added and gone:
+        for new, old in _renamed(repo, parent, sha).items():
+            if new in added and old in gone and old not in taken:
+                pairs[new] = old
+                taken.add(old)
+    return pairs
+
+
+_GRAVE_MIN_BODY = 40
+_GRAVE_MAX_BODY = 20000
+_GRAVE_MAX_ENTRIES = 5000
+_GRAVE_SIMILARITY = 0.5
+
+
+def _body_at(repo: _Repo, rev: Optional[str], path: str) -> Optional[str]:
+    """Body (text after the frontmatter) of `path` at `rev`, or None when the
+    file is absent there or is not UTF-8."""
+    if rev is None:
+        return None
+    proc = repo.run("cat-file", "blob", f"{rev}:{path}")
+    if proc.returncode != 0:
+        return None
+    try:
+        text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return parse(text)[1]
+
+
+class _Graveyard:
+    """Memories deleted earlier in a walk: body and label state. A memory
+    added later under a new name and uid, with a body at least half as
+    similar, is judged against the label of the one it replaces. A label
+    change the audit reports also leaves the memory's earlier body and label
+    here, so a memory lowered and then deleted is judged by its earlier,
+    more restrictive label and not by the one it died with. A change a
+    waiver clears leaves nothing: the waiver accepts the new label."""
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, tuple[int, Any, bool]]] = []
+        self.staged: dict[str, list[tuple[Optional[str], tuple[int, Any, bool]]]] = {}
+
+    def stage(self, path: str, body: Optional[str], state: tuple[int, Any, bool]) -> None:
+        """Hold the label `path` had before the commit being judged changed it,
+        until `settle` says whether a waiver cleared the change."""
+        self.staged.setdefault(path, []).append((body, state))
+
+    def settle(self, reported: set[str]) -> None:
+        """Keep what was staged for the paths whose change was reported, drop
+        the rest, and empty the stage for the next commit."""
+        staged, self.staged = self.staged, {}
+        for path, held in staged.items():
+            if path in reported:
+                for body, state in held:
+                    self.add(body, state)
+
+    @staticmethod
+    def _clip(body: str) -> str:
+        return body.strip()[:_GRAVE_MAX_BODY]
+
+    def add(self, body: Optional[str], state: tuple[int, Any, bool]) -> None:
+        clipped = self._clip(body or "")
+        if len(clipped) < _GRAVE_MIN_BODY:
+            return
+        if (clipped, state) in self.entries:
+            self.entries.remove((clipped, state))
+        self.entries.append((clipped, state))
+        if len(self.entries) > _GRAVE_MAX_ENTRIES:
+            del self.entries[0]
+
+    def take(self, body: Optional[str]) -> list[tuple[int, Any, bool]]:
+        """The distinct label states, at the highest sensitivity, of the similar
+        deleted or earlier versions of a memory; empty when none is similar.
+        Access labels have no order, so each one at that sensitivity is kept.
+        The entries stay: every later copy is judged against them too."""
+        clipped = self._clip(body or "")
+        if len(clipped) < _GRAVE_MIN_BODY:
+            return []
+        similar: list[tuple[int, Any, bool]] = []
+        for old, state in self.entries:
+            if min(len(old), len(clipped)) * 3 < max(len(old), len(clipped)):
+                continue
+            ratio = difflib.SequenceMatcher(None, old, clipped, autojunk=False).ratio()
+            if ratio >= _GRAVE_SIMILARITY:
+                similar.append(state)
+        if not similar:
+            return []
+        top = max(state[0] for state in similar)
+        found: list[tuple[int, Any, bool]] = []
+        for state in similar:
+            if state[0] == top and state not in found:
+                found.append(state)
+        return found
+
+
+def _kinds_against(
+    befores: list[tuple[int, Any, bool]], after: tuple[int, Any, bool]
+) -> list[tuple[str, tuple[int, Any, bool]]]:
+    """Each label change kind `after` makes against any of `befores`, with
+    the first earlier state that shows it."""
+    seen: dict[str, tuple[int, Any, bool]] = {}
+    for before in befores:
+        for kind in _label_changes(before, after):
+            seen.setdefault(kind, before)
+    return list(seen.items())
+
+
+def _label_message(
+    kind: str, before: tuple[int, Any, bool], after: tuple[int, Any, bool]
+) -> str:
+    if kind == _LABEL_KINDS[0]:
+        return (
+            f"(read as {_rank_name(before[0])} before and {_rank_name(after[0])} "
+            f"after; {_LABEL_WAIVER_HINT})"
+        )
+    return f"(the access label is not the same before and after; {_LABEL_WAIVER_HINT})"
+
+
+def _label_findings(
+    repo: _Repo,
+    store: PurePosixPath,
+    parent: Optional[str],
+    sha: str,
+    paths: list[str],
+    sides: dict[str, list[Optional[dict[str, Any]]]],
+    origin: dict[str, str],
+    graveyard: Optional[_Graveyard] = None,
+) -> list[tuple[str, str, str, str]]:
+    """(severity, kind, path, message) for each label change one commit makes
+    to a memory (SPEC.md §"Label changes"), judged from `parent` to `sha`.
+
+    A memory with no frontmatter before has no label to change, a new file
+    has no earlier version unless it is a move or, with a `graveyard`, a
+    re-creation of a deleted memory with a similar body, and a deleted one is
+    not a change; a file whose frontmatter is gone after reads as `internal`.
+    The commit prefix does not matter: only a waiver clears the finding.
+    """
+    if parent is None:
+        return []
+    pairs = _label_pairs(repo, parent, sha, sides, origin)
+    moved_from = set(pairs.values())
+    if graveyard is not None:
+        for p in paths:
+            if p not in sides or p in moved_from:
+                continue
+            old_raw = _raw_frontmatter_at(repo, parent, p)
+            if old_raw and sides[p][1] is None:
+                graveyard.add(_body_at(repo, parent, p), _label_state(old_raw))
+    out: list[tuple[str, str, str, str]] = []
+    for p in paths:
+        if p not in sides:
+            continue
+        raw_after = _raw_frontmatter_at(repo, sha, p)
+        if raw_after is None:
+            continue
+        old_path = pairs.get(p, p)
+        raw_before = _raw_frontmatter_at(repo, parent, old_path)
+        befores: list[tuple[int, Any, bool]] = []
+        if raw_before:
+            befores = [_label_state(raw_before)]
+            if graveyard is not None and p in pairs and p not in origin:
+                # Re-created under a new uid: also judged by what the memory had before.
+                befores += graveyard.take(_body_at(repo, sha, p))
+        elif raw_before is None and graveyard is not None and p not in pairs and raw_after:
+            befores = graveyard.take(_body_at(repo, sha, p))
+        after = _label_state(raw_after)
+        for kind, before in _kinds_against(befores, after):
+            out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
+        if raw_before and graveyard is not None and _label_changes(befores[0], after):
+            graveyard.stage(p, _body_at(repo, parent, old_path), befores[0])
+    return out
+
+
+def _diff_paths(repo: _Repo, parent: str, sha: str) -> Optional[list[str]]:
+    """Repository paths that differ between `parent` and `sha`, or None when
+    git cannot list them."""
+    proc = repo.run("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", parent, sha)
+    if proc.returncode != 0:
+        return None
+    return [os.fsdecode(p) for p in proc.stdout.split(b"\0") if p.strip()]
+
+
+def _merge_label_findings(
+    repo: _Repo, store: PurePosixPath, parents: list[str], sha: str,
+    graveyard: Optional[_Graveyard] = None,
+) -> Optional[list[tuple[str, str, str, str]]]:
+    """(severity, kind, path, message) for each label change a merge makes
+    against ANY parent that holds the memory (SPEC.md §"Label changes"), or
+    None when git cannot list a parent's changes.
+
+    A parent whose version of a memory is the version at the merge base did
+    not change it, so its stale copy is not a baseline, unless no parent
+    changed the memory (then the merge itself made the change). The result
+    must not read below the sensitivity of any parent that changed the
+    memory, and its access label must equal that of at least one such parent.
+    """
+    proc = repo.run("merge-base", "--octopus", *parents)
+    base = proc.stdout.decode("ascii", "replace").strip() if proc.returncode == 0 else ""
+    held: dict[str, list[tuple[int, Any, bool]]] = {}
+    stale: dict[str, list[tuple[int, Any, bool]]] = {}
+    bases: dict[str, list[Optional[tuple[Any, bool]]]] = {}
+    listed: dict[str, int] = {}
+    old_of: dict[str, str] = {}
+    fresh: dict[str, int] = {}
+    after_state: dict[str, tuple[int, Any, bool]] = {}
+    sources: dict[str, list[tuple[tuple[int, Any, bool], str, str]]] = {}
+    renamed: set[str] = set()
+    for parent in parents:
+        paths = _diff_paths(repo, parent, sha)
+        if paths is None:
+            return None
+        sides, origin = _memory_sides(repo, store, parent, sha, paths)
+        pairs = _label_pairs(repo, parent, sha, sides, origin)
+        if graveyard is not None:
+            moved_from = set(pairs.values())
+            for p in paths:
+                if p in sides and p not in moved_from and sides[p][1] is None:
+                    old_raw = _raw_frontmatter_at(repo, parent, p)
+                    if old_raw:
+                        graveyard.add(_body_at(repo, parent, p), _label_state(old_raw))
+        for p in paths:
+            if p not in sides:
+                continue
+            listed[p] = listed.get(p, 0) + 1
+            raw_after = _raw_frontmatter_at(repo, sha, p)
+            if raw_after is None:
+                continue
+            after_state[p] = _label_state(raw_after)
+            old = pairs.get(p, p)
+            if p in pairs:
+                old_of[p] = old
+                if p not in origin:
+                    renamed.add(p)
+            raw_before = _raw_frontmatter_at(repo, parent, old)
+            if raw_before is None and raw_after and p not in pairs:
+                fresh[p] = fresh.get(p, 0) + 1
+            if not raw_before:
+                continue
+            before = _label_state(raw_before)
+            base_access: Optional[tuple[Any, bool]] = None
+            if base:
+                raw_base = _raw_frontmatter_at(repo, base, old)
+                if raw_base:
+                    base_state = _label_state(raw_base)
+                    base_access = (base_state[1], base_state[2])
+                    if base_state == before:
+                        stale.setdefault(p, []).append(before)
+                        sources.setdefault(p, []).append((before, parent, old))
+                        continue
+            held.setdefault(p, []).append(before)
+            sources.setdefault(p, []).append((before, parent, old))
+            bases.setdefault(p, []).append(base_access)
+    out: list[tuple[str, str, str, str]] = []
+    for p in [*held, *(q for q in stale if q not in held and listed.get(q, 0) == len(parents))]:
+        befores = held.get(p) or stale[p]
+        after = after_state[p]
+        top = max(befores, key=lambda state: state[0])
+        if after[0] < top[0]:
+            out.append(("BLOCKER", _LABEL_KINDS[0], p, _label_message(_LABEL_KINDS[0], top, after)))
+        inherited = listed.get(p, 0) < len(parents)
+        if inherited and base:
+            raw_base = _raw_frontmatter_at(repo, base, old_of.get(p, p))
+            if raw_base:
+                base_fm = _frontmatter_at(repo, base, old_of.get(p, p)) or {}
+                now_fm = _frontmatter_at(repo, sha, p) or {}
+                base_state = _label_state(raw_base)
+                inherited = (
+                    base_fm.get("uid") == now_fm.get("uid")
+                    and (base_state[1], base_state[2]) != (after[1], after[2])
+                )
+            elif p in old_of:
+                inherited = False
+        changers = [
+            b for b, ba in zip(held.get(p, []), bases.get(p, []))
+            if ba is None or (b[1], b[2]) != ba
+        ] or befores
+        if not inherited and all(_LABEL_KINDS[1] in _label_changes(b, after) for b in changers):
+            out.append((
+                "BLOCKER", _LABEL_KINDS[1], p,
+                _label_message(_LABEL_KINDS[1], befores[0], after),
+            ))
+    if graveyard is not None:
+        for p in {finding[2] for finding in out}:
+            for state, parent, old in sources.get(p, []):
+                if _label_changes(state, after_state[p]):
+                    graveyard.stage(p, _body_at(repo, parent, old), state)
+        for p, count in fresh.items():
+            if count != len(parents) or p in held:
+                continue
+            after = after_state[p]
+            befores = graveyard.take(_body_at(repo, sha, p))
+            for kind, before in _kinds_against(befores, after):
+                out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
+        reported = {(finding[1], finding[2]) for finding in out}
+        for p in renamed:
+            # Re-created under a new uid: also judged by what the memory had before.
+            after = after_state[p]
+            for kind, before in _kinds_against(graveyard.take(_body_at(repo, sha, p)), after):
+                if (kind, p) not in reported:
+                    out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
+    return out
+
+
 def _git_iso_date(text: str) -> datetime:
     """`datetime.fromisoformat` the way Python 3.11+ does: git prints a `Z`
     for a UTC offset (e.g. `2026-12-04T00:19:32Z`), which 3.10 rejects."""
@@ -1602,3 +2143,54 @@ def run_concurrency_audit(
     majors = [f for f in findings if f[0] == "MAJOR"]
     warns = [f for f in findings if f[0] == "WARN"]
     return blockers, majors, warns
+
+
+def _git_dir_above(target: Path) -> bool:
+    """True when `target`, or a folder above it, holds a `.git` entry (a folder
+    or the file a linked work tree uses)."""
+    here = Path(os.path.abspath(target))
+    return any(os.path.lexists(folder / ".git") for folder in (here, *here.parents))
+
+
+def label_audit(target: Path, *, audit_window_days: int = 30) -> LabelAudit:
+    """Run the Tier 2 walk on `target` for the export gate and return what it
+    learned about committed label changes (SPEC.md §"Label changes").
+
+    `unevaluated` is non-empty when a git repository holds the store but its
+    history could not be judged in full: git unusable or failing, a commit
+    whose files cannot be listed, a shallow clone (its oldest visible commit
+    reads as a root commit with nothing before it), or a failure of the walk
+    itself. A store no git repository holds, and a repository with no commit
+    yet, have no history a label could have been lowered in, so nothing is
+    left unevaluated for them.
+    """
+    audit = LabelAudit()
+    audit.window_days = audit_window_days
+    if not _git_dir_above(target):
+        return audit
+    try:
+        tier2_findings(target, audit_window_days=audit_window_days, label_audit=audit)
+    except Exception as exc:  # noqa: BLE001
+        audit.unevaluated.append(f"the commit-log walk failed ({type(exc).__name__})")
+        return audit
+    git, _problem = _find_git(target)
+    repo_top = _git_toplevel(git, target) if git is not None else None
+    if git is None or repo_top is None:
+        return audit
+    commits = subprocess.run(
+        [git, "-C", str(repo_top), "rev-list", "--all", "--max-count=1"],
+        capture_output=True, check=False, env=git_env(),
+    )
+    if commits.returncode == 0 and not commits.stdout.strip():
+        audit.unevaluated.clear()
+        return audit
+    shallow = subprocess.run(
+        [git, "-C", str(repo_top), "rev-parse", "--is-shallow-repository"],
+        capture_output=True, check=False, env=git_env(),
+    )
+    answer = shallow.stdout.strip()
+    if shallow.returncode != 0 or answer not in (b"true", b"false"):
+        audit.unevaluated.append("git could not say whether the history is shallow")
+    elif answer == b"true":
+        audit.unevaluated.append("the repository is a shallow clone, so older commits are not visible")
+    return audit
