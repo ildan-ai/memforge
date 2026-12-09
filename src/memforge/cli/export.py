@@ -21,7 +21,7 @@ DEEP_DLP_UNAVAILABLE = (
     "error: a public export needs the deep DLP scan; install it with: "
     "pip install 'ildan-memforge[dlp]'"
 )
-DEEP_DLP_REFUSED = "error: the detect-secrets program found on PATH lies inside the memory folder and is not run; install it outside the store with: pip install 'ildan-memforge[dlp]'"
+DEEP_DLP_REFUSED = "error: the detect-secrets program found by memforge lies inside the memory folder or its repository and is not run; install it outside the store with: pip install 'ildan-memforge[dlp]'"
 
 
 def _pick_source(explicit: Path | None) -> tuple[Path | None, int]:

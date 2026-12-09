@@ -164,7 +164,7 @@ def test_chunking_still_catches_a_late_secret(tmp_path, monkeypatch):
 
 
 def test_public_export_refuses_without_the_program(tmp_path, monkeypatch):
-    """When detect-secrets is not on PATH, export_okf raises deep_dlp_unavailable."""
+    """When detect-secrets is not found, export_okf raises deep_dlp_unavailable."""
     _no_program(monkeypatch, tmp_path)
     store = _store(tmp_path, {
         "clean.md": mem("mem-2026-01-01-clean-note", "clean"),
@@ -252,7 +252,7 @@ def test_a_detect_secrets_program_inside_the_store_is_refused(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith(
-        "error: the detect-secrets program found on PATH lies inside the memory folder"
+        "error: the detect-secrets program found by memforge lies inside the memory folder"
     )
     assert "pip install 'ildan-memforge[dlp]'" in captured.err
     assert captured.err.count("\n") == 1

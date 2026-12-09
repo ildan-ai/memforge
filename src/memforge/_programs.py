@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -42,13 +43,37 @@ def program_in(folder: str, name: str) -> str | None:
     return None
 
 
-def find_program(name: str) -> str | None:
-    """The absolute path of `name` from the absolute PATH entries only.
+# Programs that memforge's own extras install into the Python environment it runs
+# from. They are looked up in that environment's scripts folder before PATH: a
+# pipx install or an environment that is not activated leaves them off PATH, and
+# the scripts folder holds the version installed with memforge.
+ENVIRONMENT_PROGRAMS = ("detect-secrets",)
 
-    A `.`, empty or relative PATH entry, and the current folder that Windows
-    searches first, would each find a program committed to the store the tool
-    runs in.
+
+def own_scripts_folder() -> str | None:
+    """The absolute scripts folder of the Python environment memforge runs
+    from, or None when the interpreter reports none or a relative one."""
+    folder = sysconfig.get_path("scripts")
+    if folder and os.path.isabs(folder):
+        return folder
+    return None
+
+
+def find_program(name: str) -> str | None:
+    """The absolute path of `name`, or None.
+
+    A name in ENVIRONMENT_PROGRAMS is looked for first in the scripts folder of
+    the Python environment memforge runs from, by absolute path. Every name is
+    then looked for in the absolute PATH entries only. A `.`, empty or relative
+    PATH entry, and the current folder that Windows searches first, would each
+    find a program committed to the store the tool runs in.
     """
+    if name in ENVIRONMENT_PROGRAMS:
+        scripts = own_scripts_folder()
+        if scripts is not None:
+            found = program_in(scripts, name)
+            if found is not None:
+                return os.path.abspath(found)
     for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
         if os.path.isabs(entry):
             found = program_in(entry, name)
@@ -87,28 +112,42 @@ def _is_inside(parents: "list[Path] | tuple[Path, ...]", folder: Path) -> bool:
 
 
 def refuse_inside(name: str, path: str, *folders: Path) -> None:
-    """Raise ProgramInFolder when the real path of `path` lies inside one of
-    `folders`, or inside the repository that holds one: anyone who can commit
-    there could have replaced it, and git acts on that whole repository.
+    """Raise ProgramInFolder when `path` lies inside one of `folders`, or
+    inside the repository that holds one: anyone who can commit there could
+    have replaced it, and git acts on that whole repository.
+
+    Three views of the location are checked: the real path of the program,
+    the real path of the folder that holds it (the link itself left
+    unresolved), and the path as written. So a link that points out of a
+    folder, a path that passes through a linked folder, and a linked folder
+    inside the store that points elsewhere do not hide where the program sits.
 
     The repository check passes over a program in the scripts folder of the
     Python environment memforge runs from (a project's own virtual
     environment, inside the project repository): whoever can write there can
-    already change memforge's own code, so refusing it adds no trust. A
-    program inside one of `folders` themselves is refused wherever it lies.
+    already change memforge's own code. It does not pass over a name in
+    ENVIRONMENT_PROGRAMS: detect-secrets is the check that stops a leak, so a
+    copy inside the repository is refused. A program inside one of `folders`
+    themselves is refused wherever it lies.
 
     Folders are compared by identity, not by spelling, so a case variant or a
     linked path to the same folder is caught too.
     """
-    parents = Path(os.path.realpath(path)).parents
+    real_parents = Path(os.path.realpath(path)).parents
+    folder_of_path = Path(os.path.realpath(os.path.dirname(os.path.abspath(path))))
+    folder_parents = (folder_of_path, *folder_of_path.parents)
+    literal_parents = Path(os.path.abspath(path)).parents
     scripts = Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin")
-    own_environment = _is_inside(parents, scripts)
+    own_environment = _is_inside(real_parents, scripts) and name not in ENVIRONMENT_PROGRAMS
     for folder in folders:
-        if _is_inside(parents, folder):
-            raise ProgramInFolder(name, path, folder)
+        for parents in (real_parents, folder_parents, literal_parents):
+            if _is_inside(parents, folder):
+                raise ProgramInFolder(name, path, folder)
         top = repository_top(folder)
-        if top is not None and not own_environment and _is_inside(parents, top):
-            raise ProgramInFolder(name, path, top)
+        if top is not None and not own_environment:
+            for parents in (real_parents, folder_parents, literal_parents):
+                if _is_inside(parents, top):
+                    raise ProgramInFolder(name, path, top)
 
 
 # The variables `git rev-parse --local-env-vars` lists: each one points git at

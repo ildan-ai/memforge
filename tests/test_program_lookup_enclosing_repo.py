@@ -241,10 +241,10 @@ def _dlp_from(venv: Path, store: Path, tmp_path: Path, path: str) -> subprocess.
                           cwd=store, env=env, capture_output=True, text=True, timeout=120)
 
 
-def test_the_environment_memforge_runs_from_is_trusted_inside_the_repository(tmp_path):
-    """Whoever can write to the scripts folder of memforge's own environment
-    can already change memforge's code, so a program there is run even when
-    that environment sits inside the repository holding the memory folder."""
+def test_the_environment_memforge_runs_from_is_refused_for_detect_secrets_inside_the_repository(tmp_path):
+    """detect-secrets is the check that stops a leak, so it is not run from a
+    virtual environment that sits inside the repository holding the memory
+    folder: anyone who can commit there could have planted it."""
     repo, store, venv = _project_with_venv(tmp_path)
     marker = tmp_path / "ran"
     _stub(venv / "bin", "detect-secrets",
@@ -253,8 +253,8 @@ def test_the_environment_memforge_runs_from_is_trusted_inside_the_repository(tmp
 
     proc = _dlp_from(venv, store, tmp_path, os.pathsep.join([str(venv / "bin"), REAL_PATH]))
 
-    assert marker.exists(), proc.stdout + proc.stderr
-    assert "deep_scan_failed" not in proc.stdout + proc.stderr
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert f"detect-secrets resolves to {venv / 'bin' / 'detect-secrets'}, inside {repo}" in proc.stdout
 
 
 def test_a_program_elsewhere_in_the_repository_is_still_refused_from_that_environment(tmp_path):
