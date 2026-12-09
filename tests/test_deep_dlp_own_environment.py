@@ -5,6 +5,7 @@ not name it; the guards stay."""
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import sysconfig
 from pathlib import Path
@@ -17,6 +18,7 @@ from memforge.export import ExportError, export_okf
 from memforge.cli import dlp_scan
 
 from tests.export_support import mem, build_store
+from tests.label_audit_support import commit, init_repo
 
 
 REAL = find_program("detect-secrets")
@@ -61,6 +63,17 @@ def _wrapper(folder):
     path.write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n', encoding="utf-8")
     os.chmod(path, 0o755)
     return path
+
+
+def _git_folder(tmp_path):
+    """A folder holding only a git stand-in, for a PATH that must still let
+    the export read the history of a real repository."""
+    folder = tmp_path / "gitbin"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "git"
+    path.write_text(f'#!/bin/sh\nexec "{shutil.which("git")}" "$@"\n', encoding="utf-8")
+    os.chmod(path, 0o755)
+    return folder
 
 
 def _store(tmp_path):
@@ -260,10 +273,13 @@ def test_memory_dlp_scan_refuses_the_scripts_program_inside_the_store(
 
 
 def _repo_with_store(tmp_path):
-    """A git repository (a .git folder is enough) whose memory folder is a subfolder."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    """A real git repository with one commit whose memory folder is a subfolder.
+
+    Export reads the store's history before it scans, and refuses a repository
+    whose history cannot be read, so an empty .git folder would stop it there."""
+    repo = init_repo(tmp_path / "repo")
     store = build_store(repo / "mem", {"clean.md": mem("mem-2026-01-01-clean-note", "clean")}, two_oh=False)
+    commit(repo, "store")
     return repo, store
 
 
@@ -295,7 +311,7 @@ def test_the_same_scanner_in_an_environment_outside_the_repository_is_found(
     _wrapper(tmp_path / "envbin")
     _scripts(monkeypatch, tmp_path / "envbin")
     monkeypatch.setattr(sys, "prefix", str(tmp_path))
-    _path_only(monkeypatch, tmp_path)
+    _path_only(monkeypatch, tmp_path, _git_folder(tmp_path))
     out = tmp_path / "out"
 
     result = export_okf(store, out)

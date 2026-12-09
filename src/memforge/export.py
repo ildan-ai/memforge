@@ -52,7 +52,7 @@ from memforge.bundle_linkcheck import _wikilink_matches, check_links
 from memforge.bundle_okf import check_okf, iter_live_files
 from memforge.bundle_view import memory_view, uid_resolver
 from memforge.cli._config import TIER_ORDER, tier_rank
-from memforge.cli._concurrency_audit import _is_valid_slug
+from memforge.cli._concurrency_audit import _is_valid_slug, label_audit
 from memforge.cli.dlp_scan import (_DeepScanFailed, _detect_secrets_in, _scan_decoded, check_sensitivity_mismatch)
 from memforge._programs import ProgramInFolder, find_program_outside
 import tempfile
@@ -100,6 +100,16 @@ def _deep_canary_text() -> str:
 UID_FORM = re.compile(r"mem-\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
+# What `str(error)` says for a code that has no counts and needs more than its name.
+_MESSAGES = {
+    "label_audit_unavailable": (
+        "the commit history of this store could not be read in full (a shallow clone, "
+        "or git is missing or failing), so a lowered label cannot be ruled out; "
+        "fetch the full history or fix git, then export again"
+    ),
+}
+
+
 class ExportError(Exception):
     """Raised when the export must fail; carries a code and reason counts."""
 
@@ -110,7 +120,7 @@ class ExportError(Exception):
 
     def __str__(self):
         if not self.counts:
-            return self.code
+            return _MESSAGES.get(self.code, self.code)
         pairs = " ".join(f"{key}={self.counts[key]}" for key in sorted(self.counts))
         return f"{self.code} {pairs}"
 
@@ -1220,7 +1230,9 @@ def classify_all(source: Path, rels: list[str], tier: str) -> list[Candidate]:
     The reserved names and the casefold-equality collision rule override
     any earlier reason, because they depend on the whole file list rather
     than on one file. A memory that survives every rule is then projected
-    once; a stale-after that will not project leaves it out. See
+    once; a stale-after that will not project leaves it out. A memory with an
+    open Tier 2 label finding is left out as `label_lowered`, and a store whose
+    history cannot be judged raises `label_audit_unavailable`. See
     SPEC.md "Export operation".
     """
     uid_map = _build_uid_map(source, rels)
@@ -1242,6 +1254,17 @@ def classify_all(source: Path, rels: list[str], tier: str) -> list[Candidate]:
             project_okf(c.result, superseded_by_path=None, competing_claim=False)
         except ValueError:
             c.reason = "bad_stale_after"
+    # A memory whose label a commit lowered, or whose access label a commit changed,
+    # stays out until that commit is waived; history that cannot be judged stops the export.
+    audit = label_audit(source)
+    for c in cands:
+        if c.reason is not None or c.result is None:
+            continue
+        uid = c.result.values.get("uid")
+        if audit.holds(c.relpath, uid):
+            c.reason = "label_lowered"
+    if audit.unevaluated:
+        raise ExportError("label_audit_unavailable")
     if tier == "public":
         live = [c for c in cands if c.reason is None]
         flagged = deep_dlp_flagged(deep_dlp_program(source), [(c.relpath, c.text) for c in live])
