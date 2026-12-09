@@ -59,6 +59,7 @@ _INVARIANT_FINDING_MARKERS = (
     "index_ceiling_raised",
     "recall_ceiling_raised",
     "MEMORY.md leaves out",
+    "not_canonical",
 )
 
 

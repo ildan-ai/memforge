@@ -330,7 +330,7 @@ def test_label_mirror_mismatch_sensitivity_absent_bare(tmp_path: Path) -> None:
 
 
 def test_label_mirror_mismatch_sensitivity_absent_both(tmp_path: Path) -> None:
-    """Both sensitivity forms absent is a BLOCKER label_mirror_mismatch."""
+    """Both sensitivity forms absent in a 2.0-form file is a BLOCKER label_mirror_mismatch."""
     _write(tmp_path, "index.md",
            "---\n"
            'okf_version: "0.3"\n'
@@ -339,7 +339,8 @@ def test_label_mirror_mismatch_sensitivity_absent_both(tmp_path: Path) -> None:
     # A memory with no sensitivity key in either form.
     _write_memory(tmp_path, "test.md",
                   name="Test", type="feedback",
-                  uid="test-uid")
+                  uid="test-uid",
+                  **{"x-memforge-uid": "test-uid"})
     findings = audit_2_0(tmp_path)
     codes = [f.code for f in findings]
     assert "label_mirror_mismatch" in codes
@@ -743,11 +744,18 @@ def test_file_findings_sensitivity_mismatch(tmp_path: Path) -> None:
 
 def test_file_findings_sensitivity_absent_both(tmp_path: Path) -> None:
     """sensitivity absent in both forms."""
-    fm = {"name": "T", "type": "feedback"}
+    fm = {"name": "T", "type": "feedback", "x-memforge-uid": "t-uid"}
     findings = file_findings(fm, "test.md")
     mismatches = [f for f in findings if f.code == "label_mirror_mismatch"]
     assert len(mismatches) >= 1
     assert "absent in both forms" in mismatches[0].detail
+
+
+def test_file_findings_1_0_form_without_sensitivity_is_not_canonical() -> None:
+    """A 1.0-form mapping without sensitivity yields a single WARN not_canonical."""
+    fm = {"name": "T", "type": "feedback"}
+    findings = file_findings(fm, "test.md")
+    assert [(f.level, f.code) for f in findings] == [("WARN", "not_canonical")]
 
 
 def test_file_findings_access_label_conflict(tmp_path: Path) -> None:

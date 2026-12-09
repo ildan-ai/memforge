@@ -24,6 +24,7 @@ from memforge.bundle import (
 from memforge.bundle_okf import check_okf, iter_live_files
 from memforge.discovery import read_text_no_follow
 from memforge.frontmatter import has_frontmatter, parse
+from memforge.bundle_view import is_2_0_form
 
 
 # ---------------------------------------------------------------------------
@@ -148,13 +149,27 @@ def file_findings(fm: dict, relpath: str, *, competing_claim: bool = False) -> l
     -------
     list[AuditFinding]
         Every per-file finding for this file.  Returns ``[]`` for a mapping
-        that is not a memory file.
+        that is not a memory file.  A mapping with no ``x-memforge-`` key
+        yields the single WARN ``not_canonical``.
     """
     if not _is_memory_file(fm):
         return []
 
     findings: list[AuditFinding] = []
     r = read_memory(fm)
+
+    if not is_2_0_form(fm):
+        # A file wholly in 1.0 form was written by a client that does not know 2.0.
+        # The reader rules accept it (the higher label wins, so nothing is exposed)
+        # and the next write or okf-project canonicalizes it. See SPEC section
+        # "Bare mirror (v2.0.0+)".
+        findings.append(AuditFinding(
+            level="WARN",
+            code="not_canonical",
+            path=relpath,
+            detail="not canonical; the next write or okf-project fixes it",
+        ))
+        return findings
 
     # -- Invariant 30: label mirroring and access_label_conflict -------------
     bare_sens = fm.get("sensitivity")

@@ -284,12 +284,13 @@ def test_prefixed_file_with_an_access_conflict_in_a_1x_folder_still_gets_its_lab
     assert "both.md: label_mirror_mismatch: sensitivity differs: bare='public', x-memforge='internal'" in blob["violations"]
 
 
-def test_mixed_form_file_is_reported(tmp_path: Path) -> None:
+def test_1_0_form_file_in_a_2_0_folder_is_reported_as_not_canonical(tmp_path: Path) -> None:
     tmp_path.joinpath("m").mkdir()
     folder = make_mixed(tmp_path / "m")
     blob = _audit(folder)
-    assert "detail_c.md: label_mirror_mismatch: x-memforge-sensitivity absent, bare sensitivity present" in blob["violations"]
-    assert any(h.startswith("detail_c.md: projection_drift:") for h in blob["health"])
+    assert "detail_c.md: not_canonical: not canonical; the next write or okf-project fixes it" in blob["health"]
+    assert not any("detail_c.md" in v and "label_mirror_mismatch" in v for v in blob["violations"])
+    assert not any(h.startswith("detail_c.md: projection_drift:") for h in blob["health"])
 
 
 def test_a_failing_invariant_check_is_a_violation(tmp_path: Path, monkeypatch) -> None:
