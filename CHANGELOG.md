@@ -8,6 +8,10 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+### Fixed
+
+- Spec: "Current spec version" now reads 2.0.0 (it read 1.0.0). The "Keys that stay bare" list now names `type`, `description`, `tags` and `stale_after` beside `sensitivity`, `access`, `identity` and `signature`, and says that `title` is a computed OKF key with no 1.0 form, so it matches the projection table and the reference implementation. No normative change.
+
 ## [2.0.0] - 2026-12-09
 
 **Major: every memory store becomes an Open Knowledge Format (OKF) v0.3 bundle. Package 2.0.0 / spec 2.0.0 (was 1.0.0). For most users there is nothing to do: after the next write, a store used on one machine migrates in one verified commit, and one command undoes it. See `docs/migrating-to-2.0.md`.**

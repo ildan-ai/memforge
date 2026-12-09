@@ -120,6 +120,7 @@ A 2.0 memory file carries three families of frontmatter keys.
 
 **Keys that stay bare.**
 - `sensitivity` is always written both bare and as `x-memforge-sensitivity`, with equal values. `access` is optional: when a memory has one, it is written both bare and as `x-memforge-access`, with equal values; when it has none, neither form is written. The bare form lets a reader that knows only 1.0 read the label correctly. Without it, such a reader would treat an absent `sensitivity` as `internal` (§"Sensitivity classification").
+- `type`, `description`, `tags` and `stale_after` are OKF keys that are also MemForge keys, with the same name and value in both. They stay bare (see the table above). `title` is not a 1.0 key: it is written only as an OKF key, computed from `x-memforge-name`.
 - The legacy `identity` and `signature` keys stay bare and are preserved byte for byte, as §"Attribution fields and legacy fields" requires.
 
 ### Reader rules (normative)
@@ -1096,7 +1097,7 @@ The `references_global` and `referenced_by_global` fields support cross-folder r
 
 ## Versioning
 
-**Current spec version**: 1.0.0.
+**Current spec version**: 2.0.0.
 
 The spec version lives in `spec/VERSION`. Breaking changes bump per semantic versioning applied to spec semantics:
 
