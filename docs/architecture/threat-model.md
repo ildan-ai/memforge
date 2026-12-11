@@ -1,6 +1,6 @@
 # MemForge Threat Model
 
-Version: 2.0.0. Read with `overview.md`; control IDs (SC-nn) are defined in its section 6. Method: STRIDE per asset, against the system as built.
+Version: 2.0.1. Read with `overview.md`; control IDs (SC-nn) are defined in its section 6. Method: STRIDE per asset, against the system as built.
 
 The table ranks nothing. Residual risk says what still works for an attacker and who owns the remaining control. Where a residual is one of the known limits stated in `CHANGELOG.md` (1.0.0, Security) or `spec/known-limitations.md`, it is quoted in those words.
 
