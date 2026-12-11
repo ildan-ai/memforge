@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ildan-memforge"
-version = "2.0.0"
+version = "2.0.1"
 description = "MemForge: portable, agent-neutral persistent memory for coding agents (ILDAN)."
 # The long description is the README with its relative links pinned to the
 # release tag; setup.py supplies it.

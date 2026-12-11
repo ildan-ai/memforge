@@ -12,7 +12,7 @@ Claude Code adapter for MemForge. Loads a MemForge folder via the `autoMemoryDir
      "autoMemoryDirectory": "~/.claude/projects/<project>/memory/"
    }
    ```
-4. Install the auto-commit hook: see `hooks/memory-auto-commit.sh`. Register it under `PostToolUse` in `~/.claude/settings.json` matching `Write|Edit`.
+4. Install the header-restore and auto-commit hooks: see `hooks/restore-memory-header.py` and `hooks/memory-auto-commit.sh`. Register them as one command under `PostToolUse` in `~/.claude/settings.json` matching `Write|Edit` (see "Settings.json registration").
 5. `git init` in the memory folder so the hook has somewhere to commit.
 
 Restart Claude Code for the settings change to take effect.
@@ -29,7 +29,31 @@ Matches two kinds of folder by default:
 
 Both must be git-initialized for the hook to commit. Edit the hook to add other folders.
 
-Register under `PostToolUse` with matcher `Write|Edit`.
+Register under `PostToolUse` with matcher `Write|Edit`, started by the header-restore hook below.
+
+### Header-restore hook
+
+Register this hook if a MemForge folder is also your `autoMemoryDirectory`. Without it, memories you write through Claude Code lose their name, type and tags.
+
+**What goes wrong.** For a `.md` file under `autoMemoryDirectory`, Claude Code's `Write` and `Edit` tools rewrite the frontmatter before the file reaches disk (measured on Claude Code 2.1.345). They keep `name` and `description` at the top level, turn the `name` into a slug (`My Note` becomes `my-note`) or set `name: ""` when there is none, and move every other key under a `metadata:` block. MemForge reads the top level, so it no longer sees the memory's name, type, tags or any `x-memforge-` key. The body is kept. If the `metadata:` block already held a key of the same name, the old nested value replaces the new one. Files elsewhere, and files written by a shell command, are not touched.
+
+**What the hook does.** `hooks/restore-memory-header.py` runs after each `Write` or `Edit` and puts back the header that was meant to be written, which Claude Code still passes to the hook. It also:
+
+- keeps Claude Code's own `node_type`, `originSessionId` and `modified` under `metadata:`. A file that carries an `originSessionId` there is left alone on later edits, so a restored file stays restored;
+- copies a `type` found only under `metadata:` to the top level, for memories Claude Code writes in its own shape;
+- leaves the file as it is when the body or the header values on disk are not the ones that were written, since something else has changed it.
+
+Register it under `PostToolUse` with matcher `Write|Edit`, with the absolute path of the Python interpreter that has `ildan-memforge` installed (see the recall hook below). Claude Code runs the hooks of one event at the same time, so do not register the auto-commit hook beside it: pass the auto-commit hook as an argument, as the example below does, and it runs after the restore (on Windows, put the path of `bash.exe` before it). The hook never blocks a write. If it fails, it prints `restore-memory-header: internal error (<error class>); header not restored` to stderr; if it leaves a rewritten header in place because the file is not what was written, it prints `restore-memory-header: the file does not match what was written; header not restored`. It waits at most 5 seconds for a store's write lock (on Windows, as long as the lock is held, up to the hook's `timeout`).
+
+Set `MEMFORGE_MEMORY_ROOTS` in the command to your `autoMemoryDirectory`, as the example does. Without it the hook covers the same folders as the write gate below, which follow the project Claude Code was opened in, and a memory written from another project is not restored. On Windows, set it in the `env` block of `settings.json` instead.
+
+**Memories already rewritten.** The hook does not repair old damage. An affected file has no `type` at the top level. This lists the files with no line that starts with `type:` (`MEMORY.md` and `index.md` never have one):
+
+```bash
+grep -rL --include='*.md' '^type:' <memory-folder>
+```
+
+If the folder is a git repository, take the header from the last good commit (`git log -p -- <file>`). Otherwise move the keys back to the top level by hand.
 
 ### Read-tracker hook
 
@@ -82,8 +106,8 @@ In `~/.claude/settings.json`:
         "matcher": "Write|Edit",
         "hooks": [{
           "type": "command",
-          "command": "/absolute/path/to/hooks/memory-auto-commit.sh",
-          "timeout": 10
+          "command": "MEMFORGE_MEMORY_ROOTS=/absolute/path/to/memory /absolute/path/to/memforge-env/bin/python /absolute/path/to/hooks/restore-memory-header.py /absolute/path/to/hooks/memory-auto-commit.sh",
+          "timeout": 20
         }]
       },
       {

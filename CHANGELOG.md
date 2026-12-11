@@ -8,9 +8,31 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-11
+
+**Patch: a hook that keeps the header on memories written through Claude Code, and two corrections to the spec text. Package 2.0.1 / spec 2.0.0 (unchanged).**
+
 ### Fixed
 
+- Claude Code adapter: memories written through Claude Code keep their MemForge header. When a MemForge folder is also Claude Code's `autoMemoryDirectory`, its `Write` and `Edit` tools move every frontmatter key except `name` and `description` under `metadata:`, so MemForge saw no name, type or tags. The new `PostToolUse` hook `adapters/claude-code/hooks/restore-memory-header.py` puts the header back. Register it as `adapters/claude-code/README.md` shows. The hook is in the source distribution and the repository, not in the wheel; the package code is unchanged.
 - Spec: "Current spec version" now reads 2.0.0 (it read 1.0.0). The "Keys that stay bare" list now names `type`, `description`, `tags` and `stale_after` beside `sensitivity`, `access`, `identity` and `signature`, and says that `title` is a computed OKF key with no 1.0 form, so it matches the projection table and the reference implementation. No normative change.
+
+### Spec compatibility
+
+Spec 2.0.0, unchanged. The two spec corrections are not normative. No migration.
+
+### Pre-ship review
+
+Red team, threat-model review, package QA, docs check and scrub ran before the tag, after three review rounds on the hook itself. The red team and the reviews found these in the hook; each was reproduced and fixed, with a test that failed first for all but the last, which is a documentation change:
+
+- A hook run that came late could lower a `sensitivity` or `access` label that had been raised after the write, when the older text also held that key under `metadata:`.
+- A header written in an unusual way (for example a flow mapping, or keys indented under `---`) came back in a form MemForge could not read.
+- A memory whose `name` was not already a slug, an edit that deleted a whole line, and an edit of text with curly quotes were not restored.
+- A write lock held by another MemForge command made the hook wait without limit. It now waits 5 seconds (on Windows there is no limit of its own), and only when the file needs a repair.
+- A rewritten file the hook could not restore was left without a message.
+- The documented setup did not cover a memory folder that belongs to another project; it now sets `MEMFORGE_MEMORY_ROOTS`.
+
+Not fixed: a header value that YAML 1.1 and YAML 1.2 read differently (an unquoted `yes`, or `12e3`) keeps Claude Code's form, and the hook says so. Two sessions that write the same memory at the same moment, with the same body and headers that differ only by a null key, can leave the older header. A program that writes the same memory without taking the store lock, in the millisecond or so between the hook's read and its write, can be overwritten.
 
 ## [2.0.0] - 2026-12-09
 
