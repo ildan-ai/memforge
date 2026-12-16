@@ -64,7 +64,7 @@ DEFAULT_PATH = _default_path()
 # substring heuristic, so a cloud command that merely mentions a local model
 # name cannot bypass the local-only gate. Re-exported here for back-compat.
 from memforge.cli._llm_dispatch import is_local_dispatcher  # noqa: E402,F401
-from memforge.recall import _access_labels, _access_ok, _sensitivity_ok  # noqa: E402
+from memforge.recall import _access_labels, _access_ok, _sensitivity_label, _sensitivity_ok  # noqa: E402
 
 # Cloud-egress sensitivity ceiling (dedup-sensitivity-02). Mirrors lint's
 # CLOUD_SENSITIVITY_CEILING and recall's default surfacing posture: only
@@ -82,7 +82,7 @@ def cloud_egress_eligible(fm: dict) -> Optional[str]:
     dispatcher, or a machine-readable skip reason when it must not. Reuses
     recall._sensitivity_ok / _access_ok so dedup's egress filter is identical to
     recall and lint (no parallel heuristic)."""
-    sens = str(fm.get("sensitivity") or "internal").lower()
+    sens = _sensitivity_label(fm.get("sensitivity"))
     if not _sensitivity_ok(sens, CLOUD_SENSITIVITY_CEILING):
         return "sensitivity_above_ceiling"
     if not _access_ok(_access_labels(fm.get("access")), None):

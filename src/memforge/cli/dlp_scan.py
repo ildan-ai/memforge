@@ -16,11 +16,18 @@
 #   --strict                Exit 1 on any BLOCKER finding (credentials, private
 #                           keys, SSN, etc.). MAJOR findings (ARNs, JWTs,
 #                           generic password assignments) do NOT trip --strict.
+#                           A file that cannot be read is a BLOCKER; a coverage gap
+#                           (file cut short, symbolic link, unusable store config,
+#                           missing named folder) is a MAJOR finding.
 #   --strict-major          Exit 1 on any BLOCKER OR MAJOR finding. Use this in a
 #                           CI/pre-commit gate that must block on MAJOR-severity
 #                           hits too (dlp-strict-exit: header now matches the
 #                           BLOCKER-only --strict behavior; --strict-major is the
 #                           any-finding gate).
+#
+# Public values MemForge writes into a store (a fingerprint, a commit id, a public
+# key) are blanked out, one whole value at a time and only in the file and place
+# that holds them, before either layer reads the text. See _dlp_public_values.py.
 #
 # Pure-Python, no external deps. Default-on regex patterns. Pattern
 # customization currently requires editing PATTERNS in this module; there is no
@@ -29,6 +36,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import re
@@ -43,7 +51,9 @@ from typing import Iterable, Optional, Sequence
 
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside
+from memforge.cli._dlp_public_values import mask_public_values
 from memforge.discovery import LinkReadRefused, access_error, read_bytes_no_follow
+from memforge.paths import ARCHIVE_DIRNAMES
 
 
 @dataclass
@@ -117,6 +127,44 @@ PATTERNS: list[Pattern] = [
     # weakening it (dlp-unquoted-cred-01).
     Pattern("ssn_us_spaced", re.compile(r"\b(?!000|666|9\d{2})\d{3}\s(?!00)\d{2}\s(?!0000)\d{4}\b"), "BLOCKER", "restricted"),
 ]
+
+
+# The two private-key block patterns above, as a begin line and an end line. A
+# block is a begin, at least 100 characters, then the nearest end. Matching the
+# two lines apart and pairing them by position takes time in proportion to the
+# text; the single expression with a lazy gap rescanned to the end of the text
+# from every begin line that had no end, so a file of begin lines took time in
+# proportion to its square.
+_BLOCK_GAP = 100
+_BLOCK_PARTS: dict[str, tuple[re.Pattern, re.Pattern]] = {
+    "private_key_pem_body": (
+        re.compile(r"-----BEGIN ((RSA|DSA|EC|PGP|ENCRYPTED) )?PRIVATE KEY-----"),
+        re.compile(r"-----END ((RSA|DSA|EC|PGP|ENCRYPTED) )?PRIVATE KEY-----"),
+    ),
+    "ssh_private_key_body": (
+        re.compile(r"-----BEGIN OPENSSH PRIVATE KEY-----"),
+        re.compile(r"-----END OPENSSH PRIVATE KEY-----"),
+    ),
+}
+
+
+def _block_matches(name: str, text: str) -> list[tuple[int, int]]:
+    """(start, end) of each private-key block of the named body pattern, the
+    same blocks its regex matches, found in one pass over the text."""
+    begin_re, end_re = _BLOCK_PARTS[name]
+    ends = [(m.start(), m.end()) for m in end_re.finditer(text)]
+    end_starts = [e[0] for e in ends]
+    found: list[tuple[int, int]] = []
+    resume = 0
+    for begin in begin_re.finditer(text):
+        if begin.start() < resume:
+            continue
+        i = bisect.bisect_left(end_starts, begin.end() + _BLOCK_GAP)
+        if i == len(ends):
+            break  # no end follows, so no later begin can have one
+        found.append((begin.start(), ends[i][1]))
+        resume = ends[i][1]
+    return found
 
 
 PATTERN_TIER_BY_NAME: dict[str, str] = {p.name: p.implied_tier for p in PATTERNS}
@@ -202,17 +250,27 @@ def scan_text(text: str, file: Path, entropy_threshold: float = 4.5) -> list[Fin
     out: list[Finding] = []
     seen: set[tuple[int, str, int, int]] = set()
     for line_no, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue  # no pattern matches a line with no visible character
         # (pattern, severity, start, end) for each match on this line. Every
         # excerpt is cut after all of them are known, so no finding prints a
         # secret another finding on the same line matched.
         hits: list[tuple[str, str, int, int]] = []
         for pat in PATTERNS:
-            for m in pat.regex.finditer(line):
-                key = (line_no, pat.name, m.start(), m.end())
+            # A private-key block is found by the linear matcher in both passes:
+            # its expression rescans to the end of the line from every begin
+            # marker that has no end, which is quadratic on a line of markers.
+            spans = (
+                _block_matches(pat.name, line)
+                if pat.name in _BLOCK_PARTS
+                else [(m.start(), m.end()) for m in pat.regex.finditer(line)]
+            )
+            for start, end in spans:
+                key = (line_no, pat.name, start, end)
                 if key in seen:
                     continue
                 seen.add(key)
-                hits.append((pat.name, pat.severity, m.start(), m.end()))
+                hits.append((pat.name, pat.severity, start, end))
 
         # Bare secret access key (no keyword, no assignment): {40,} base64 OR
         # {40,} hex, entropy-gated so prose runs / git anchors do not false-
@@ -264,9 +322,13 @@ def scan_text(text: str, file: Path, entropy_threshold: float = 4.5) -> list[Fin
     # scan run over the whole text, not line-by-line (dlp-multiline-01).
     multiline_patterns = [pat for pat in PATTERNS if pat.name.endswith("_body")]
     for pat in multiline_patterns:
-        for m in pat.regex.finditer(text):
-            line_no = text.count("\n", 0, m.start()) + 1
-            key = (line_no, pat.name, m.start(), m.end())
+        # The blocks come in order, so each line number counts only the text
+        # since the last block: counting from the top each time is quadratic.
+        counted, line_no = 0, 1
+        for start, end in _block_matches(pat.name, text):
+            line_no += text.count("\n", counted, start)
+            counted = start
+            key = (line_no, pat.name, start, end)
             if key in seen:
                 continue
             seen.add(key)
@@ -303,7 +365,12 @@ def _detect_secrets_program(*folders: Path) -> Optional[str]:
     return None
 
 
-def run_detect_secrets(files: list[Path], stores: Sequence[Path] = ()) -> list[Finding]:
+def run_detect_secrets(
+    files: list[Path],
+    stores: Sequence[Path] = (),
+    unscanned: Optional[list[tuple[str, str, bool]]] = None,
+    masked: Optional[dict[Path, bytes]] = None,
+) -> list[Finding]:
     """Optional supplement using detect-secrets if installed.
 
     Catches obfuscation patterns the regex set misses (split keys, base64
@@ -312,19 +379,30 @@ def run_detect_secrets(files: list[Path], stores: Sequence[Path] = ()) -> list[F
     detect-secrets scans only files under the folder it runs in and reports
     nothing for the rest, so it is run once per parent folder, in that folder,
     on base names. Findings carry the paths the caller passed. A detect-secrets
-    inside one of `stores` is refused.
+    inside one of `stores` is refused. The deep layer is optional and there is no
+    option that asks for it, so a program that is not installed is a coverage
+    note (added to ``unscanned``, by design); one that is found and fails is a
+    deep_scan_failed BLOCKER.
+
+    A file named in ``masked`` is scanned from the bytes given there, not from
+    the disk: they are the file with its public values blanked out, and the
+    deep layer must read the same text as the pattern layer.
     """
     if not files:
         return []
+    masked = masked or {}
     try:
         program = _detect_secrets_program(*stores)
     except ProgramInFolder as exc:
         return [_deep_scan_failed(exc.folder, f"refused: {exc}")]
     if program is None:
+        if unscanned is not None:
+            unscanned.append(("deep layer (detect-secrets)", DEEP_LAYER_REASON, True))
         return []
     files_by_folder: dict[Path, dict[Path, Path]] = {}
     for f in files:
-        files_by_folder.setdefault(f.parent, {})[Path(f.name)] = f
+        if f not in masked:
+            files_by_folder.setdefault(f.parent, {})[Path(f.name)] = f
     out: list[Finding] = []
     for folder, file_by_name in files_by_folder.items():
         try:
@@ -335,6 +413,8 @@ def run_detect_secrets(files: list[Path], stores: Sequence[Path] = ()) -> list[F
         for finding in findings:
             finding.file = file_by_name.get(finding.file, finding.file)
             out.append(finding)
+    if masked:
+        out.extend(_detect_secrets_on_copies(program, list(masked.items()), "masked content"))
     return out
 
 
@@ -464,18 +544,25 @@ def _redact(line: str, spans: list[tuple[int, int]]) -> str:
     return out if len(line.strip()) <= 160 else out + "..."
 
 
+# The most bytes of one file the scan reads. A store is writable by anyone
+# with commit access, so a file of any size can be in it; the report names a
+# file it cut short.
+MAX_SCAN_BYTES = 8 * 1024 * 1024
+
+
 def _read_for_scan(
-    path: Path, root: Optional[Path] = None
+    path: Path, root: Optional[Path] = None, limit: Optional[int] = None
 ) -> tuple[Optional[bytes], list[Finding]]:
     """Read a file's bytes, or report why it was not read.
 
     A path that is not scanned is always a finding: a file dropped without a
     line of output reads as "clean". Give ``root`` for a file found by walking
     a memory folder, so a folder on the way swapped for a link is not
-    followed; a file named with ``--paths`` is read as named.
+    followed; a file named with ``--paths`` is read as named. A file longer
+    than ``limit`` is read up to it and reported.
     """
     try:
-        return read_bytes_no_follow(path, root=root), []
+        raw = read_bytes_no_follow(path, root=root, limit=None if limit is None else limit + 1)
     except LinkReadRefused as exc:
         # The refusal also covers a path that is not a regular file. Only a
         # path that is a link now takes the lower severity; anything else
@@ -495,6 +582,24 @@ def _read_for_scan(
             Finding(path, 0, "unreadable_file", "BLOCKER",
                     f"not scanned: {exc.strerror or exc}")
         ]
+    if limit is None or len(raw) <= limit:
+        return raw, []
+    return _without_partial_character(raw[:limit]), [
+        Finding(path, 0, "file_truncated_for_scan", "MAJOR",
+                f"larger than {limit // (1024 * 1024)} MiB; only the first "
+                f"{limit // (1024 * 1024)} MiB were scanned")
+    ]
+
+
+def _without_partial_character(raw: bytes) -> bytes:
+    """``raw`` without a UTF-8 character the cut left half written, so the cut
+    itself is not reported as bytes that are not UTF-8."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.reason == "unexpected end of data":
+            return raw[: exc.start]
+    return raw
 
 
 def _decode_for_scan(raw: bytes, path: Path) -> tuple[str, list[Finding]]:
@@ -535,13 +640,20 @@ def _scan_decoded(
     ], findings
 
 
+def _file_notes(undecodable: list[Finding], notes: list[Finding]) -> list[Finding]:
+    """The finding about the file itself. A file with NUL bytes is already
+    reported as binary or UTF-16, so the replaced bytes are not a second line
+    for the same file."""
+    return notes or undecodable
+
+
 def scan_file(path: Path) -> list[Finding]:
     raw, findings = _read_for_scan(path)
     if raw is None:
         return findings
     text, undecodable = _decode_for_scan(raw, path)
     notes, content = _scan_decoded(text, path)
-    return findings + undecodable + notes + content
+    return findings + _file_notes(undecodable, notes) + content
 
 
 def check_sensitivity_mismatch(
@@ -591,6 +703,44 @@ def check_sensitivity_mismatch(
             f"'{max_tier}' from body content (tier order: "
             f"{' < '.join(TIER_ORDER)})"
         ),
+    )
+
+
+def _is_archived(path: Path, store: Path) -> bool:
+    """True when ``path`` is under a folder at the top of ``store`` that is an
+    archive folder. Memory-audit leaves out only that top-level folder, while
+    the export leaves out an archive folder at any depth; the label check is
+    dropped only where both agree, so a folder that happens to be named
+    archive deeper in a live topic is still judged. A path that cannot be
+    placed under the store is not archived."""
+    try:
+        parts = path.relative_to(store).parts
+    except ValueError:
+        return False
+    return len(parts) > 1 and parts[0] in ARCHIVE_DIRNAMES
+
+
+def _config_start(path: Path, staged: bool) -> Path:
+    """The folder whose config governs a file that is in no walked store: the
+    working folder for staged content, else the file's own folder. The
+    working folder's config is never applied to a file it does not contain."""
+    if staged:
+        return Path.cwd()
+    try:
+        return path.resolve().parent
+    except (OSError, RuntimeError):
+        return path.parent
+
+
+def _store_config_finding(start: Path, problem: str) -> Finding:
+    """The MAJOR finding for a store whose config cannot be used. The problem
+    text can quote the config, so it is redacted like any scanned line."""
+    line = problem.splitlines()[0] if problem else ""
+    hits = scan_text(line, start)
+    excerpt = hits[0].excerpt if hits else _redact(line, [])
+    return Finding(
+        start / ".memforge" / "config.yaml", 0, "store_config_unusable", "MAJOR",
+        f"{excerpt}; the default settings were used for this store",
     )
 
 
@@ -684,17 +834,43 @@ def staged_blobs() -> list[tuple[Path, Optional[bytes], list[Finding]]]:
     return out
 
 
+def _detect_secrets_on_copies(
+    program: str, copies: list[tuple[Path, bytes]], what: str
+) -> list[Finding]:
+    """Run detect-secrets on content that is not on the disk as it is to be
+    read: the staged blobs, or a file with its public values blanked out.
+
+    detect-secrets reads files from disk and only scans files under the folder
+    it runs in. Each blob is written to a private temporary folder under its
+    own base name (several detect-secrets filters key on the name),
+    detect-secrets runs in that folder, and findings are reported against the
+    path given with the blob. The folder is removed on every way out.
+    """
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path_by_copy: dict[Path, Path] = {}
+            for index, (path, blob) in enumerate(copies):
+                copy = Path(str(index)) / path.name
+                (Path(tmp) / copy).parent.mkdir()
+                (Path(tmp) / copy).write_bytes(blob)
+                path_by_copy[copy] = path
+            findings = _detect_secrets_in(program, Path(tmp), list(path_by_copy))
+    except _DeepScanFailed as exc:
+        return [_deep_scan_failed(Path("."), f"on the {what}: {exc}")]
+    except OSError as exc:
+        # No temporary copy means no deep scan; the regex and entropy findings
+        # already collected must still be printed.
+        return [_deep_scan_failed(Path("."), f"could not stage content for it: {exc}")]
+    for finding in findings:
+        finding.file = path_by_copy.get(finding.file, finding.file)
+    return findings
+
+
 def _detect_secrets_on_staged(
     staged: list[tuple[Path, bytes]], repository: Path,
 ) -> list[Finding]:
-    """Run detect-secrets on the staged content.
-
-    detect-secrets reads files from disk and only scans files under the folder
-    it runs in. Each staged blob is written to a private temporary folder under
-    its own base name (several detect-secrets filters key on the name),
-    detect-secrets runs in that folder, and findings are reported against the
-    staged path. A detect-secrets inside `repository` is refused.
-    """
+    """Run detect-secrets on the staged content. A detect-secrets inside
+    `repository` is refused."""
     if not staged:
         return []
     try:
@@ -703,36 +879,92 @@ def _detect_secrets_on_staged(
         return [_deep_scan_failed(Path("."), f"refused: {exc}")]
     if program is None:
         return []
+    return _detect_secrets_on_copies(program, staged, "staged content")
+
+
+def _staged_stores() -> list[Path]:
+    """The folders a staged path can be a store's own file in: the repository
+    root, which is the current folder, and each default memory folder inside
+    it. A staged path is judged by its place under one of these, never by its
+    name alone, so a file of the same name anywhere else gets no exemption."""
+    from memforge.paths import default_memory_paths
+
+    here = Path.cwd()
+    stores = [here]
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            staged_path_by_copy: dict[Path, Path] = {}
-            for index, (path, blob) in enumerate(staged):
-                copy = Path(str(index)) / path.name
-                (Path(tmp) / copy).parent.mkdir()
-                (Path(tmp) / copy).write_bytes(blob)
-                staged_path_by_copy[copy] = path
-            findings = _detect_secrets_in(program, Path(tmp), list(staged_path_by_copy))
-    except _DeepScanFailed as exc:
-        return [_deep_scan_failed(Path("."), f"on the staged content: {exc}")]
-    except OSError as exc:
-        # No temporary copy means no deep scan; the regex and entropy findings
-        # already collected must still be printed.
-        return [_deep_scan_failed(Path("."), f"could not stage content for it: {exc}")]
-    for finding in findings:
-        finding.file = staged_path_by_copy.get(finding.file, finding.file)
-    return findings
+        defaults = default_memory_paths()
+    except OSError:
+        return stores
+    for folder in defaults:
+        folder = folder if folder.is_absolute() else here / folder
+        if folder != here and here in folder.parents:
+            stores.append(folder)
+    return stores
 
 
-def memory_folder_files() -> list[tuple[Path, Path]]:
-    """Every file to scan in the default memory folders, with its folder."""
-    from memforge.paths import ARCHIVE_DIRNAMES, default_memory_paths
+def _without_public_values(
+    path: Path, text: str, store: Optional[Path], staged_stores: Sequence[Path]
+) -> Optional[str]:
+    """``text`` with the public values MemForge writes blanked out, or None.
+
+    A scanned store passes its own folder as ``store``; a staged path is
+    placed under each of ``staged_stores`` instead. A file named with
+    ``--paths`` has neither and is scanned whole.
+    """
+    places = [(store, path)] if store is not None else [
+        (root, Path.cwd() / path) for root in staged_stores
+    ]
+    for root, where in places:
+        try:
+            rel = where.relative_to(root).parts
+        except ValueError:
+            continue
+        shown = mask_public_values(rel, text, root)
+        if shown is not None:
+            return shown
+    return None
+
+
+# Folders (and, for a linked worktree, the one file) the walk leaves out. They
+# hold version-control internals and bytecode, not store content; staged and
+# committed content is covered by --staged. Each one met is reported.
+_SKIPPED_NAMES = (".git", "__pycache__")
+VERSION_CONTROL_REASON = "version-control or cache entry"
+DEEP_LAYER_REASON = "pattern scan only, deep scan not installed"
+
+
+def memory_folder_files(
+    skipped: Optional[list[tuple[str, str, bool]]] = None,
+    walked: Optional[list[Path]] = None,
+) -> list[tuple[Path, Path]]:
+    """Every file to scan in the default memory folders, with its folder.
+
+    Archive folders and files of any type are included: a secret kept in an
+    archive or in a text file is still in the store. What the walk does not
+    cover is appended to ``skipped`` as (path, reason, by_design). By design
+    means expected on a healthy store; anything else is a gap. Each folder that
+    was walked is appended to ``walked``, so a folder with no files in it is
+    still known to the caller.
+    """
+    from memforge.paths import MEMORY_PATH_ENV, default_memory_paths
 
     out: list[tuple[Path, Path]] = []
     folders: list[Path] = list(default_memory_paths())
-    skip = {*ARCHIVE_DIRNAMES, ".git", "__pycache__"}
+    found = False
     for folder in folders:
         if not os.path.exists(folder) and access_error(folder) is None:
+            # A folder named on purpose that is not there was not scanned; a
+            # default location that is absent is only a store nobody made.
+            if skipped is not None and os.environ.get(MEMORY_PATH_ENV):
+                skipped.append((str(folder), "memory folder does not exist", False))
             continue
+        if os.path.exists(folder) and not os.path.isdir(folder):
+            if skipped is not None:
+                skipped.append((str(folder), "not a folder", False))
+            continue
+        found = True
+        if walked is not None:
+            walked.append(folder)
         # os.walk does not descend into a linked directory. Links are listed
         # (never followed) so the scan reports each one.
         # A directory that cannot be listed is added too, so the scan reports
@@ -741,17 +973,42 @@ def memory_folder_files() -> list[tuple[Path, Path]]:
         for root, dirs, names in os.walk(
             folder, onerror=lambda err: unlistable.append(Path(err.filename))
         ):
-            dirs[:] = [d for d in dirs if d not in skip]
             here = Path(root)
+            if skipped is not None:
+                skipped.extend(
+                    (str(here / n), VERSION_CONTROL_REASON, True)
+                    for n in [*dirs, *names] if n in _SKIPPED_NAMES
+                )
+            dirs[:] = [d for d in dirs if d not in _SKIPPED_NAMES]
             out.extend((here / d, folder) for d in dirs if os.path.islink(here / d))
-            out.extend((here / n, folder) for n in names if n.endswith(".md"))
+            out.extend((here / n, folder) for n in names if n not in _SKIPPED_NAMES)
         out.extend((u, folder) for u in unlistable)
+    if not found and skipped is not None:
+        skipped.append(("(no memory folder)", "none was found, so nothing was scanned", False))
     return out
 
 
-def emit_text(findings: list[Finding]) -> None:
+def _coverage_notes(by_design: Sequence[tuple[str, str, bool]]) -> list[str]:
+    """Plain-words lines for what the scan leaves out on purpose."""
+    notes = []
+    skipped = sum(1 for _, reason, _ in by_design if reason == VERSION_CONTROL_REASON)
+    if skipped:
+        notes.append(f"version-control and cache entries not scanned ({skipped})")
+    if any(reason == DEEP_LAYER_REASON for _, reason, _ in by_design):
+        notes.append(DEEP_LAYER_REASON)
+    return notes
+
+
+def emit_text(
+    findings: list[Finding], by_design: Sequence[tuple[str, str, bool]] = ()
+) -> None:
+    """Print the findings, then what was left out on purpose. A gap that is
+    not by design is a finding, so a run with one never prints clean."""
+    notes = _coverage_notes(by_design)
     if not findings:
         print("DLP: clean (0 findings)")
+        for note in notes:
+            print(f"  {visible(note)}")
         return
     by_sev: dict[str, list[Finding]] = {}
     for f in findings:
@@ -765,6 +1022,8 @@ def emit_text(findings: list[Finding]) -> None:
             print(f"  {visible(f.file)}:{f.line_no}  [{f.pattern}]  {visible(f.excerpt)}")
     print(f"\nTotal findings: {len(findings)}  (BLOCKER={len(by_sev.get('BLOCKER', []))}, "
           f"MAJOR={len(by_sev.get('MAJOR', []))}, MINOR={len(by_sev.get('MINOR', []))})")
+    for note in notes:
+        print(f"  {visible(note)}")
 
 
 @terminal_safe
@@ -778,7 +1037,11 @@ def main() -> int:
     src.add_argument("--staged", action="store_true",
                      help="Scan the staged content of git-staged files")
     src.add_argument("--memory-folders", action="store_true", help="Scan default memory folders")
-    p.add_argument("--strict", action="store_true", help="Exit 1 on any BLOCKER finding")
+    p.add_argument("--strict", action="store_true",
+                   help="Exit 1 on any BLOCKER finding. A file that cannot be read is a "
+                        "BLOCKER. A coverage gap (file cut short, symbolic link, unusable "
+                        "store config, missing named folder) is a MAJOR finding and needs "
+                        "--strict-major.")
     p.add_argument("--strict-major", action="store_true", help="Exit 1 on any BLOCKER or MAJOR finding")
     p.add_argument("--no-detect-secrets", action="store_true",
                    help="Skip detect-secrets supplementary scan even when installed")
@@ -795,12 +1058,32 @@ def main() -> int:
                         "Hard-floor: cannot disable when implied tier is privileged.")
     args = p.parse_args()
 
-    from memforge.cli._config import load_config
-    cfg = load_config()
-    config_xcheck = bool(cfg.get("dlp", {}).get("enforce_sensitivity_cross_check", True))
-    cross_check_active = _cross_check_enabled(args.no_sensitivity_cross_check, config_xcheck)
+    not_scanned: list[tuple[str, str, bool]] = []
+    store_checks: dict[Path, bool] = {}
+    store_problems: list[Finding] = []
+
+    def cross_check_for(start: Path) -> bool:
+        """Whether the label check runs for files of the store at ``start``.
+
+        The store's own config decides, never the working folder's. A config
+        that cannot be used keeps the check on and is reported once, whether
+        or not the operator has switched the check off for this run: a config
+        the scan cannot read is a gap in what it knows about the store.
+        """
+        if start not in store_checks:
+            from memforge.cli._config import load_store_config
+
+            cfg, problem = load_store_config(start)
+            store_checks[start] = _cross_check_enabled(
+                False, bool(cfg.get("dlp", {}).get("enforce_sensitivity_cross_check", True))
+            )
+            if problem is not None:
+                store_problems.append(_store_config_finding(start, problem))
+        return False if args.no_sensitivity_cross_check else store_checks[start]
 
     loaded: list[tuple[Path, Optional[bytes], list[Finding]]]
+    walked_folders: list[Path] = []
+    roots: dict[Path, Optional[Path]] = {}
     if args.staged:
         try:
             loaded = staged_blobs()
@@ -811,30 +1094,62 @@ def main() -> int:
             print("DLP: no staged files")
             return 0
     elif args.paths or args.memory_folders:
-        named = [(Path(f), None) for f in args.paths] if args.paths else memory_folder_files()
-        loaded = [(f, *_read_for_scan(f, root)) for f, root in named]
+        named = (
+            [(Path(f), None) for f in args.paths]
+            if args.paths
+            else memory_folder_files(not_scanned, walked_folders)
+        )
+        loaded = [(f, *_read_for_scan(f, root, MAX_SCAN_BYTES)) for f, root in named]
+        roots = dict(named)
         # A file named on the command line is the operator's own choice; the
         # memory folders are stores anyone with commit access can write to.
         stores = sorted({root for _, root in named if root is not None})
     else:
         sys.stderr.write("error: specify --paths, --staged, or --memory-folders\n")
         return 2
+    # A store with no file in it is judged by its config too, which may sit in a
+    # folder above it and so is not reached through a file.
+    for folder in walked_folders:
+        cross_check_for(folder)
+    for where, reason, _ in not_scanned:
+        sys.stderr.write(f"memory-dlp-scan: not scanned: {visible(where)} ({visible(reason)})\n")
 
     findings: list[Finding] = []
     scanned: list[tuple[Path, bytes]] = []
+    masked_files: dict[Path, bytes] = {}
+    staged_stores = _staged_stores() if args.staged else []
     entropy_threshold = math.inf if args.no_entropy else args.entropy_threshold
     for f, raw, problems in loaded:
         findings.extend(problems)
         if raw is None:
             continue
-        scanned.append((f, raw))
         text, undecodable = _decode_for_scan(raw, f)
-        findings.extend(undecodable)
-        notes, per_file = _scan_decoded(text, f, entropy_threshold)
-        findings.extend(notes)
+        # A file cut short or not valid UTF-8 is scanned as it is: any doubt
+        # about what the file holds leaves its public values in the scan.
+        shown = None
+        if not problems and not undecodable:
+            shown = _without_public_values(f, text, roots.get(f), staged_stores)
+        if shown is None:
+            scanned.append((f, raw))
+        else:
+            masked_files[f] = shown.encode("utf-8")
+            scanned.append((f, masked_files[f]))
+        notes, per_file = _scan_decoded(text if shown is None else shown, f, entropy_threshold)
+        findings.extend(_file_notes(undecodable, notes))
         findings.extend(per_file)
 
-        if cross_check_active or _privileged_floor_engaged(per_file):
+        store = roots.get(f)
+        start = store if store is not None else _config_start(f, args.staged)
+        # Archived content is scanned for secrets like any other, but it is
+        # not a live memory, so its label is not judged. Only a folder at the
+        # top of the store counts, the one place memory-audit and the export
+        # both treat as an archive.
+        # Read the store's config for every file, so a store of only archived
+        # files still reports a config it cannot use.
+        check_labels = cross_check_for(start)
+        if store is not None and _is_archived(f, store):
+            continue
+        if check_labels or _privileged_floor_engaged(per_file):
             mismatch = check_sensitivity_mismatch(text, f, per_file)
             if mismatch is not None:
                 findings.append(mismatch)
@@ -843,9 +1158,16 @@ def main() -> int:
         if args.staged:
             findings.extend(_detect_secrets_on_staged(scanned, Path.cwd()))
         else:
-            findings.extend(run_detect_secrets([f for f, _ in scanned], stores))
+            findings.extend(
+                run_detect_secrets([f for f, _ in scanned], stores, not_scanned, masked_files)
+            )
 
-    emit_text(findings)
+    findings.extend(store_problems)
+    findings.extend(
+        Finding(Path(where), 0, "not_scanned", "MAJOR", reason)
+        for where, reason, by_design in not_scanned if not by_design
+    )
+    emit_text(findings, not_scanned)
 
     if not findings:
         return 0

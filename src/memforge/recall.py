@@ -52,7 +52,8 @@ from memforge.frontmatter import has_frontmatter, load_bounded, parse as _mf_par
 
 # --- artifact constants -----------------------------------------------------
 
-INDEX_VERSION = 1
+# 2: entries store unreadable access values as a restricting label; version 1 caches are rebuilt.
+INDEX_VERSION = 2
 INDEX_REL_PATH = ".memforge/recall-index.json"
 SYNONYMS_REL_PATH = ".memforge/recall-synonyms.yaml"
 
@@ -202,12 +203,30 @@ def _as_str_list(value: Any) -> list[str]:
     return []
 
 
+# Label given to an `access` value that is present but cannot be read as text
+# labels (a mapping, number, boolean or nested value). It is not in
+# _OPEN_ACCESS, so _access_ok denies it: unreadable means restricted.
+_UNREADABLE_ACCESS_LABEL = "unreadable"
+
+
 def _access_labels(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(a).strip().lower() for a in value if str(a).strip()]
-    if isinstance(value, str) and value.strip():
+    """Labels of an `access` value, lowercased. A missing, null or empty value
+    gives no labels (visible). Any value that is present but not text, or a list
+    of text, an empty mapping included, gives the unreadable label, so every reader fails closed."""
+    if value is None:
+        return []
+    if isinstance(value, str):
         return [a.strip().lower() for a in value.split(",") if a.strip()]
-    return []
+    if isinstance(value, list):
+        labels: list[str] = []
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    labels.append(item.strip().lower())
+            else:
+                labels.append(_UNREADABLE_ACCESS_LABEL)
+        return labels
+    return [_UNREADABLE_ACCESS_LABEL]
 
 
 # --- synonym loading --------------------------------------------------------
@@ -395,7 +414,7 @@ def build_index(folder: Path, synonyms: Optional[dict[str, list[str]]] = None) -
             "name": name,
             "desc": _normalize_desc(fm.get("description")),
             "tier": str(v.get("tier") or "index"),
-            "sensitivity": str(r.sensitivity or "internal").lower(),
+            "sensitivity": _sensitivity_label(r.sensitivity),
             "access": _access_labels(r.access),
             "always": _as_bool(v.get("always")),
             "do_not_inject": _as_bool(v.get("do_not_inject")),
@@ -571,6 +590,24 @@ class Hit:
     folder: str
 
 
+MAX_ACCESS_LABELS = 32
+
+
+def _clean_access(raw: Any) -> list[str]:
+    """The access labels of an index entry, bounded. What the bound or the
+    shape drops is not read as "no label": a list longer than the bound, an item
+    that is not text, or a value that is not a list gives the unreadable label,
+    so the entry is restricted."""
+    if isinstance(raw, list) and not raw:
+        return []
+    if not isinstance(raw, list):
+        return [_UNREADABLE_ACCESS_LABEL]
+    labels = [_clean(a, 64).lower() for a in raw[:MAX_ACCESS_LABELS] if isinstance(a, str)]
+    if len(raw) > MAX_ACCESS_LABELS or not all(isinstance(a, str) for a in raw):
+        labels.append(_UNREADABLE_ACCESS_LABEL)
+    return labels
+
+
 def _sanitize_payload(payload: dict[str, Any], folder: str) -> Optional[dict[str, Any]]:
     """Validate + sanitize a loaded index. The index is a derived artifact that a
     tampered workspace could rewrite, and its contents are injected into the
@@ -583,7 +620,6 @@ def _sanitize_payload(payload: dict[str, Any], folder: str) -> Optional[dict[str
     for uid, e in entries.items():
         if not isinstance(uid, str) or not isinstance(e, dict):
             continue
-        access = e.get("access") or []
         clean[uid] = {
             "uid": uid,
             "path": _clean(e.get("path", ""), 512),
@@ -591,7 +627,7 @@ def _sanitize_payload(payload: dict[str, Any], folder: str) -> Optional[dict[str
             "desc": _clean(e.get("desc", ""), DESC_MAX_CHARS),
             "tier": _clean(e.get("tier", "index"), 32),
             "sensitivity": _clean(e.get("sensitivity", "internal"), 32).lower(),
-            "access": [_clean(a, 64).lower() for a in access if isinstance(a, str)][:32],
+            "access": _clean_access(e.get("access")),
             "always": e.get("always") is True,
             "do_not_inject": e.get("do_not_inject") is True,
         }
@@ -629,6 +665,18 @@ def load_index(folder: Path) -> Optional[dict[str, Any]]:
         return _sanitize_payload(payload, str(folder))
     except Exception:
         return None
+
+
+def _sensitivity_label(value: Any) -> str:
+    """The sensitivity label of a memory, lowercased. A missing, null or blank
+    value is `internal`. Any other value that is not text (YAML reads `no` and
+    `off` as false, and `0` as a number) is unreadable and is the most
+    restricted tier, as an unknown word already is."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "internal"
+    if not isinstance(value, str):
+        return "privileged"
+    return value.strip().lower()
 
 
 def _sensitivity_ok(entry_sens: str, ceiling: Optional[str]) -> bool:

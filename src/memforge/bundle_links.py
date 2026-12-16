@@ -295,6 +295,9 @@ def _clean_target(raw_target: str) -> str | None:
         if close == -1:
             return None
         target = target[1:close]
+    elif not target:
+        # A target of only spaces names nothing; the link check reports it.
+        return ""
     else:
         # Drop trailing "title" part (anything after first whitespace)
         target = target.split(None, 1)[0]

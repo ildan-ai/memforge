@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from memforge.cli.detect import (
+    QueueError,
     _item_id,
     _load_queue,
     _merge_into_queue,
@@ -70,10 +71,11 @@ def test_load_queue_absent(tmp_path: Path) -> None:
     assert q == []
 
 
-def test_load_queue_malformed(tmp_path: Path) -> None:
+def test_load_queue_malformed_is_an_error_not_an_empty_queue(tmp_path: Path) -> None:
     p = tmp_path / "q.json"
     p.write_text("not json", encoding="utf-8")
-    assert _load_queue(p) == []
+    with pytest.raises(QueueError):
+        _load_queue(p)
 
 
 def test_write_then_load_roundtrip(tmp_path: Path) -> None:

@@ -606,6 +606,7 @@ def audit_target(
     enforce_sensitivity_export_gate: bool = True,
     max_always_count: int = 8,
     max_always_description_chars: int = 600,
+    config_problem: Optional[str] = None,
 ) -> tuple[int, Optional[dict]]:
     """Audit one folder. Returns (violation_count, optional json blob)."""
     print()
@@ -654,6 +655,14 @@ def audit_target(
         violations.append(
             f".memforge/config.yaml: {exc}; the folder is audited as 1.x"
         )
+    else:
+        # A config the audit cannot use is not a reason to audit with weaker
+        # settings and report clean: the settings it would have switched off
+        # stay on, and the folder fails its integrity check.
+        if config_problem is not None:
+            violations.append(
+                f".memforge/config.yaml: {config_problem}; the default settings were used"
+            )
 
     # One pass over the folder so a projected superseded_by path resolves to the
     # replacement's uid, not to its file stem. A 1.x folder never needs it.
@@ -1277,24 +1286,15 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "v0.4 sensitivity export-tier gate: fail BLOCKER on any file whose "
             "declared sensitivity exceeds <tier>. Defaults to "
-            "audit.default_export_tier from .memforge/config.yaml when set, "
+            "audit.default_export_tier from the audited folder's "
+            ".memforge/config.yaml when set, "
             "otherwise the gate is no-op. Privileged files always block when "
             "the gate runs, regardless of config disable."
         ),
     )
     args = p.parse_args(argv)
 
-    from memforge.cli._config import load_config
-    cfg = load_config()
-    audit_cfg = cfg.get("audit", {})
-    export_tier = args.export_tier or audit_cfg.get("default_export_tier")
-    if export_tier == "":
-        export_tier = None
-    enforce_export = bool(audit_cfg.get("enforce_sensitivity_export_gate", True))
-
-    recall_cfg = cfg.get("recall", {})
-    max_always_count = int(recall_cfg.get("max_always_count", 8))
-    max_always_description_chars = int(recall_cfg.get("max_always_description_chars", 600))
+    from memforge.cli._config import audit_limits, load_store_config
 
     targets: list[Path] = [pp.expanduser().resolve() for pp in args.path] or _default_paths()
 
@@ -1324,6 +1324,17 @@ def main(argv: list[str] | None = None) -> int:
     json_reports: list[dict] = []
 
     for t in targets:
+        cfg, config_problem = load_store_config(t)
+        audit_cfg = cfg.get("audit", {})
+        export_tier = args.export_tier or audit_cfg.get("default_export_tier")
+        if export_tier == "":
+            export_tier = None
+        enforce_export = bool(audit_cfg.get("enforce_sensitivity_export_gate", True))
+
+        max_always_count, max_always_description_chars, limits_problem = audit_limits(cfg)
+        if limits_problem is not None:
+            config_problem = "; ".join(p for p in (config_problem, limits_problem) if p)
+
         nv, blob = audit_target(
             t,
             stale_days=args.stale_days,
@@ -1334,6 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
             enforce_sensitivity_export_gate=enforce_export,
             max_always_count=max_always_count,
             max_always_description_chars=max_always_description_chars,
+            config_problem=config_problem,
         )
         total_violations += nv
         if blob is not None:

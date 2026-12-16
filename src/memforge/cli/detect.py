@@ -26,17 +26,26 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
 from typing import Iterable, Optional
 
-from memforge._terminal import terminal_safe
+from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside
 from memforge.bundle_view import memory_view
+from memforge.cli._config import audit_limits, load_store_config
 from memforge.cli._llm_dispatch import is_local_dispatcher
 from memforge.cli.audit import audit_target
-from memforge.discovery import access_error, folder_is_2_0, is_generated_name, read_text_no_follow, walk_md_files
+from memforge.discovery import (
+    access_error,
+    folder_is_2_0,
+    is_generated_name,
+    read_text_no_follow,
+    walk_md_files,
+    write_text_inside,
+)
 from memforge.paths import ARCHIVE_DIRNAMES, default_memory_paths
 
 
@@ -69,23 +78,63 @@ def _item_id(category: str, detail: str) -> str:
 
 # ---------- queue read / merge / write ----------
 
-def _load_queue(queue_path: Path) -> list[dict]:
-    """Load the existing queue. Returns [] if absent or malformed."""
-    if not os.path.isfile(queue_path):
+class QueueError(Exception):
+    """The queue file exists but cannot be used. It is never overwritten: it
+    may hold a person's work in progress."""
+
+
+def _load_queue(queue_path: Path) -> list:
+    """Load the existing queue. Returns [] only when there is no queue file.
+
+    A file that cannot be read, is not JSON or is not a list raises
+    QueueError, so the caller stops before it writes over it.
+    """
+    if not os.path.lexists(queue_path):
         return []
     try:
-        data = json.loads(queue_path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return []
+        # Opened without blocking and checked once opened: a pipe or a device
+        # where the queue should be must not hold the run.
+        fd = os.open(queue_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise QueueError(f"cannot use the queue {queue_path}: not a regular file")
+            data = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise QueueError(
+            f"cannot use the queue {queue_path}: {visible(getattr(exc, 'strerror', None) or exc)}"
+        ) from None
+    if not isinstance(data, list):
+        raise QueueError(f"cannot use the queue {queue_path}: it is not a JSON list")
+    return data
+
+
+def _usable_item(item: object) -> bool:
+    """An item the merge can reason about: a mapping with a text id, a text or
+    absent category and a text or absent folder. Any other item is kept as it
+    is and never changed or closed."""
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and isinstance(item.get("category", ""), str)
+        and isinstance(item.get("folder", ""), str)
+    )
+
+
+def _field(item: object, key: str) -> object:
+    """One field of a queue item, None for an item that is not a mapping."""
+    return item.get(key) if isinstance(item, dict) else None
+
+
+def _same_folder(a: str, b: str) -> bool:
+    return a == b or os.path.realpath(a) == os.path.realpath(b)
 
 
 def _merge_into_queue(
     existing: list[dict],
     new_findings: list[dict],
     collected: Iterable[str] = (),
+    skipped_folders: Iterable[str] = (),
+    scanned_folders: Optional[Iterable[str]] = None,
 ) -> tuple[list[dict], int, int]:
     """Merge new_findings into existing queue.
 
@@ -96,19 +145,41 @@ def _merge_into_queue(
     - Open items in a category listed in `collected` that this run did not
       find are marked 'resolved'. Categories the run skipped are left alone,
       because absence there means "not checked", not "fixed".
+    - An item whose folder was not looked at (missing or not a folder) is
+      left open. Items without a "folder" field (lessons) are never
+      protected by this.
+    - With `scanned_folders`, an item whose folder is not one of them is left
+      as it is: a run that looked at one folder says nothing about another.
+    - An item the merge cannot read (see `_usable_item`) is kept as it is.
 
     Returns (merged_queue, added_count, skipped_count).
     """
     collected_set = set(collected)
+    skipped_folders_set = set(skipped_folders)
+    scanned = None if scanned_folders is None else list(scanned_folders)
     found_ids = {finding["id"] for finding in new_findings}
-    existing_ids = {item["id"]: item for item in existing}
+    usable = [item for item in existing if _usable_item(item)]
+    odd = [item for item in existing if not _usable_item(item)]
+    existing_ids = {item["id"]: item for item in usable}
     added = 0
     skipped = 0
     merged = []
-    for item in existing:
+    for item in usable:
         status = item.get("status")
         fid = item["id"]
-        if status == "open" and item.get("category") in collected_set and fid not in found_ids:
+        folder = item.get("folder")
+        looked_at = (
+            scanned is None
+            or folder is None
+            or any(_same_folder(folder, s) for s in scanned)
+        )
+        if (
+            status == "open"
+            and item.get("category") in collected_set
+            and fid not in found_ids
+            and folder not in skipped_folders_set
+            and looked_at
+        ):
             item = {
                 **item,
                 "status": "resolved",
@@ -127,17 +198,24 @@ def _merge_into_queue(
             added += 1
     # Sort by priority then by id for stable output.
     merged.sort(key=lambda x: (PRIORITY_ORDER.get(x.get("category", ""), 99), x["id"]))
-    return merged, added, skipped
+    return merged + odd, added, skipped
 
 
-def _write_queue(queue_path: Path, queue: list[dict]) -> None:
+def _write_queue(queue_path: Path, queue: list) -> None:
     """Atomically write the queue file.
 
     Uses a temp file + rename to avoid partial writes corrupting an
-    in-progress editor session that may have the queue open.
+    in-progress editor session that may have the queue open. The temp file is
+    made new, never opened where something already is: a link planted at its
+    name is removed (the link, not its target) and the write goes to a file the
+    run created.
     """
     tmp = queue_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(queue, indent=2, ensure_ascii=False), encoding="utf-8")
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    write_text_inside(
+        queue_path.parent, tmp, json.dumps(queue, indent=2, ensure_ascii=False)
+    )
     tmp.replace(queue_path)
 
 
@@ -310,6 +388,8 @@ def _build_rule_catalog(targets: list[Path]) -> list[str]:
 
 # ---------- child interpreters ----------
 
+_RECALL_WEAK_MAX_SCORE = 3  # the memory-lint --min-score default: a score at or below it is recall-weak
+
 # Runs one package module the way `python -m` would, after replacing the
 # child's import path with the one handed over on the command line.
 _CHILD_BOOTSTRAP = (
@@ -341,9 +421,72 @@ def _run_module(
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
+def _child_json(module: str, args: list[str], timeout: int, target: Path) -> Optional[list]:
+    """Run a child tool and return its JSON list, or None when the child failed.
+
+    A child that times out, cannot start, exits non-zero, or prints anything
+    but a JSON list has not looked at the folder. The caller treats None as
+    "not checked", never as "nothing found".
+    """
+    name = module.rsplit(".", 1)[-1]
+    try:
+        proc = _run_module(module, args, timeout)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        sys.stderr.write(
+            f"[memforge-detect] {name} failed on {visible(target)}: {visible(exc)}\n"
+        )
+        return None
+    if proc.returncode != 0:
+        err_lines = [line for line in (proc.stderr or "").splitlines() if line.strip()]
+        err = err_lines[-1] if err_lines else "no error output"
+        sys.stderr.write(
+            f"[memforge-detect] {name} failed on {visible(target)}: "
+            f"exit {proc.returncode}: {visible(err)}\n"
+        )
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write(
+            f"[memforge-detect] {name} failed on {visible(target)}: output was not JSON\n"
+        )
+        return None
+    if not isinstance(parsed, list):
+        sys.stderr.write(
+            f"[memforge-detect] {name} failed on {visible(target)}: "
+            "output was not a JSON list\n"
+        )
+        return None
+    return parsed
+
+
+def _mark_unchecked(unchecked: Optional[set[str]], *categories: str) -> None:
+    if unchecked is not None:
+        unchecked.update(categories)
+
+
 # ---------- collect findings from primitives ----------
 
-def _collect_audit_findings(targets: list[Path]) -> list[dict]:
+def _store_audit_settings(target: Path) -> tuple[dict, Optional[str]]:
+    """The audit limits configured by the store being audited, not by the working
+    folder, and the problem with its config if it has one. The loader is the
+    one memory-audit uses, so the two agree on which configs are unusable."""
+    cfg, problem = load_store_config(target)
+    audit_cfg = cfg.get("audit", {})
+    max_count, max_chars, limits_problem = audit_limits(cfg)
+    if limits_problem is not None:
+        problem = "; ".join(p for p in (problem, limits_problem) if p)
+    return ({
+        "export_tier": audit_cfg.get("default_export_tier") or None,
+        "enforce_sensitivity_export_gate": bool(
+            audit_cfg.get("enforce_sensitivity_export_gate", True)
+        ),
+        "max_always_count": max_count,
+        "max_always_description_chars": max_chars,
+    }, problem)
+
+
+def _collect_audit_findings(targets: list[Path], unchecked: Optional[set[str]] = None) -> list[dict]:
     """Run memory-audit on each target and collect integrity + convention-drift findings."""
     import io
     from contextlib import redirect_stdout
@@ -356,6 +499,18 @@ def _collect_audit_findings(targets: list[Path]) -> list[dict]:
             continue
         buf = io.StringIO()
         try:
+            settings, config_problem = _store_audit_settings(target)
+            # A folder that cannot be looked at is audited as before: the audit's
+            # own violation for it becomes a finding.
+            if config_problem is not None and access_error(target) is None:
+                # Audited with weaker settings than the store asked for, the
+                # folder would read as fine. It was not checked.
+                sys.stderr.write(
+                    f"[memforge-detect] audit not run on {visible(target)}: "
+                    f"{visible(config_problem)}\n"
+                )
+                _mark_unchecked(unchecked, "integrity", "convention-drift")
+                continue
             with redirect_stdout(buf):
                 _violation_count, blob = audit_target(
                     target,
@@ -363,12 +518,17 @@ def _collect_audit_findings(targets: list[Path]) -> list[dict]:
                     fix=False,
                     add_defaults=False,
                     json_out=True,
+                    **settings,
                 )
         except Exception as exc:
-            sys.stderr.write(f"[memforge-detect] audit failed on {target}: {exc}\n")
+            sys.stderr.write(
+                f"[memforge-detect] audit failed on {visible(target)}: {visible(exc)}\n"
+            )
+            _mark_unchecked(unchecked, "integrity", "convention-drift")
             continue
 
         if blob is None:
+            _mark_unchecked(unchecked, "integrity", "convention-drift")
             continue
 
         folder_label = target.name
@@ -393,7 +553,27 @@ def _collect_audit_findings(targets: list[Path]) -> list[dict]:
     return findings
 
 
-def _collect_dedup_findings(targets: list[Path], dispatcher: Optional[str]) -> list[dict]:
+def _holds_no_memory_files(target: Path) -> bool:
+    """True only when the folder lists cleanly and has no top-level .md file besides MEMORY.md."""
+    # A generated index.md or log.md is not a memory, but only in a 2.0 folder:
+    # a 1.x folder may hold a memory with that name. The same rule dedup uses.
+    skip_generated = folder_is_2_0(target)
+    try:
+        with os.scandir(target) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".md") or entry.name == "MEMORY.md":
+                    continue
+                if skip_generated and is_generated_name(entry.name):
+                    continue
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _collect_dedup_findings(
+    targets: list[Path], dispatcher: Optional[str], unchecked: Optional[set[str]] = None
+) -> list[dict]:
     """Run memory-dedup on each target and collect duplicate findings."""
     if not dispatcher:
         return []
@@ -401,21 +581,18 @@ def _collect_dedup_findings(targets: list[Path], dispatcher: Optional[str]) -> l
     for target in targets:
         if not os.path.isdir(target):
             continue
-        try:
-            proc = _run_module(
-                "memforge.cli.dedup",
-                ["--path", str(target), "--dispatcher", dispatcher, "--json"],
-                timeout=120,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            sys.stderr.write(f"[memforge-detect] dedup failed on {target}: {exc}\n")
+        # Dedup prints a sentence, not JSON, for an empty store; an empty
+        # store has nothing to compare and is checked.
+        if _holds_no_memory_files(target):
             continue
-        out = proc.stdout.strip()
-        if not out:
-            continue
-        try:
-            groups = json.loads(out)
-        except json.JSONDecodeError:
+        groups = _child_json(
+            "memforge.cli.dedup",
+            ["--path", str(target), "--dispatcher", dispatcher, "--json"],
+            120,
+            target,
+        )
+        if groups is None or not all(isinstance(g, dict) for g in groups):
+            _mark_unchecked(unchecked, "duplicates")
             continue
         folder_label = target.name
         for g in groups:
@@ -433,82 +610,99 @@ def _collect_dedup_findings(targets: list[Path], dispatcher: Optional[str]) -> l
     return findings
 
 
-def _collect_recall_weakness_findings(targets: list[Path]) -> list[dict]:
+def _collect_recall_weakness_findings(
+    targets: list[Path], unchecked: Optional[set[str]] = None
+) -> list[dict]:
     """Run memory-lint on each target and collect recall-weakness findings.
 
-    Picks up lint findings that signal recall-weak memories (score < 0.5).
-    Falls back gracefully if lint emits no JSON or does not support --json.
+    Reads lint's JSON report and keeps the memories lint calls recall-weak.
     """
     findings: list[dict] = []
     for target in targets:
         if not os.path.isdir(target):
             continue
-        try:
-            proc = _run_module(
-                "memforge.cli.lint", ["--path", str(target), "--json"], timeout=60
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            sys.stderr.write(f"[memforge-detect] lint failed on {target}: {exc}\n")
+        reports = _child_json(
+            "memforge.cli.lint",
+            [
+                "--path", str(target),
+                "--json",
+                "--min-score", str(_RECALL_WEAK_MAX_SCORE),
+            ],
+            60,
+            target,
+        )
+        if reports is None:
+            _mark_unchecked(unchecked, "recall-weakness")
             continue
         folder_label = target.name
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
+        for report in reports:
+            if not isinstance(report, dict):
+                _mark_unchecked(unchecked, "recall-weakness")
                 continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
+            records = report.get("records")
+            if not isinstance(records, list):
+                _mark_unchecked(unchecked, "recall-weakness")
                 continue
-            fname = record.get("file", "")
-            score = record.get("recall_score")
-            issues = record.get("issues", [])
-            if score is not None and isinstance(score, (int, float)) and score < 0.5:
-                detail = f"{fname}: recall_score={score:.2f}"
-                findings.append({
-                    "id": _item_id("recall-weakness", f"{folder_label}|{fname}"),
-                    "category": "recall-weakness",
-                    "folder": str(target),
-                    "file": fname,
-                    "detail": detail,
-                    "recall_score": score,
-                    "issues": issues,
-                })
+            for record in records:
+                if not isinstance(record, dict):
+                    _mark_unchecked(unchecked, "recall-weakness")
+                    continue
+                path = record.get("path")
+                context = record.get("recall_context")
+                score = context.get("score") if isinstance(context, dict) else None
+                if not isinstance(path, str):
+                    _mark_unchecked(unchecked, "recall-weakness")
+                    continue
+                # bool is an int subclass, but a bool score is not a score here
+                if isinstance(score, bool) or not isinstance(score, (int, float)):
+                    _mark_unchecked(unchecked, "recall-weakness")
+                    continue
+                if score <= _RECALL_WEAK_MAX_SCORE:
+                    findings.append({
+                        "id": _item_id("recall-weakness", f"{folder_label}|{path}"),
+                        "category": "recall-weakness",
+                        "folder": str(target),
+                        "file": path,
+                        "detail": f"{path}: recall_score={score}",
+                        "recall_score": score,
+                        "issues": record.get("findings", []),
+                    })
     return findings
 
 
-def _collect_cluster_findings(targets: list[Path]) -> list[dict]:
+def _collect_cluster_findings(
+    targets: list[Path], unchecked: Optional[set[str]] = None
+) -> list[dict]:
     """Run memory-cluster-suggest on each target and collect rollup candidates."""
     findings: list[dict] = []
     for target in targets:
         if not os.path.isdir(target):
             continue
-        try:
-            proc = _run_module(
-                "memforge.cli.cluster_suggest",
-                ["--path", str(target), "--json"],
-                timeout=60,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            sys.stderr.write(f"[memforge-detect] cluster-suggest failed on {target}: {exc}\n")
+        records = _child_json(
+            "memforge.cli.cluster_suggest",
+            ["--path", str(target), "--json"],
+            60,
+            target,
+        )
+        if records is None:
+            _mark_unchecked(unchecked, "convention-drift")
             continue
         folder_label = target.name
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line or not line.startswith("{"):
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("slug"), str) \
+                    or not isinstance(record.get("members"), list) \
+                    or not all(isinstance(m, str) for m in record.get("members", [])):
+                _mark_unchecked(unchecked, "convention-drift")
                 continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            topic = record.get("topic", "")
-            members = record.get("members", [])
-            detail = f"[rollup-candidate] topic={topic} count={len(members)}"
+            slug = record["slug"]
+            members = record["members"]
+            detail = f"[rollup-candidate] topic={slug} count={len(members)}"
             findings.append({
-                "id": _item_id("convention-drift", f"cluster|{folder_label}|{topic}"),
+                "id": _item_id("convention-drift", f"cluster|{folder_label}|{slug}"),
                 "category": "convention-drift",
                 "folder": str(target),
                 "detail": detail,
-                "topic": topic,
+                "topic": slug,
                 "members": members,
             })
     return findings
@@ -570,7 +764,8 @@ def main(argv: list[str] | None = None) -> int:
             "Unattended detection pass: runs audit, lint, dedup, and cluster-suggest "
             "across memory folders and optionally triages a lessons.md file via a "
             "cost-bounded local LLM. Writes a prioritized transactional findings queue. "
-            "READ-ONLY: never edits memory files."
+            "READ-ONLY: never edits memory files. Exits 1 when a check could not run "
+            "(its category is reported as not checked and its open items stay open)."
         ),
     )
     p.add_argument(
@@ -629,6 +824,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         dispatcher = None
 
+    # The queue is read before anything runs: one that cannot be used stops the
+    # run with the file untouched.
+    queue_path: Path = args.queue.expanduser().resolve()
+    try:
+        loaded_queue = _load_queue(queue_path)
+    except QueueError as exc:
+        sys.stderr.write(f"[memforge-detect] {exc}; nothing was changed\n")
+        return 1
+
     print(f"[memforge-detect] scanning {len(targets)} folder(s)", file=sys.stderr)
     if dispatcher:
         print(f"[memforge-detect] LLM dispatcher: {dispatcher}", file=sys.stderr)
@@ -640,11 +844,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # Collect findings from all primitives.
+    unchecked: set[str] = set()
     new_findings: list[dict] = []
-    new_findings.extend(_collect_audit_findings(targets))
-    new_findings.extend(_collect_dedup_findings(targets, dispatcher))
-    new_findings.extend(_collect_recall_weakness_findings(targets))
-    new_findings.extend(_collect_cluster_findings(targets))
+    new_findings.extend(_collect_audit_findings(targets, unchecked))
+    new_findings.extend(_collect_dedup_findings(targets, dispatcher, unchecked))
+    new_findings.extend(_collect_recall_weakness_findings(targets, unchecked))
+    new_findings.extend(_collect_cluster_findings(targets, unchecked))
     # Only categories actually checked this run may auto-resolve stale items.
     collected = {"integrity", "convention-drift", "recall-weakness"}
     if dispatcher:
@@ -677,23 +882,69 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
 
+    # A category the run could not check must not auto-resolve its open items.
+    collected -= unchecked
+    if unchecked:
+        sys.stderr.write(
+            f"[memforge-detect] not checked this run: {', '.join(sorted(unchecked))}; "
+            "open items in these categories were left as they are\n"
+        )
+    rc = 1 if unchecked else 0
+
+    # Folders that were never looked at protect their own open items from
+    # being auto-resolved.
+    existing = loaded_queue
+    missing: dict[str, bool] = {}
+    for t in targets:
+        if not os.path.isdir(t) and access_error(t) is None:
+            missing[str(t)] = True
+    if not args.path:
+        for p in default_memory_paths():
+            if p not in targets and not os.path.exists(p) and access_error(p) is None:
+                missing[str(p)] = False
+    report_folders = sorted(
+        folder
+        for folder, always_report in missing.items()
+        if always_report
+        or any(
+            _field(item, "status") == "open" and _field(item, "folder") == folder
+            for item in existing
+        )
+    )
+    if report_folders:
+        for folder in report_folders:
+            sys.stderr.write(
+                f"[memforge-detect] folder not checked (missing or not a folder): "
+                f"{visible(folder)}; its open items were left as they are\n"
+            )
+
     # Sort by priority.
     new_findings.sort(
         key=lambda x: (PRIORITY_ORDER.get(x.get("category", ""), 99), x["id"])
     )
 
     # Merge into existing queue (transactional: never clobber in-progress work).
-    queue_path: Path = args.queue.expanduser().resolve()
-    existing = _load_queue(queue_path)
-    done_in_existing = sum(1 for item in existing if item.get("status") == "done")
+    done_in_existing = sum(1 for item in existing if _field(item, "status") == "done")
 
-    merged, added, skipped = _merge_into_queue(existing, new_findings, collected)
+    merged, added, skipped = _merge_into_queue(
+        existing, new_findings, collected,
+        skipped_folders=missing.keys(),
+        scanned_folders=[str(t) for t in targets if str(t) not in missing],
+    )
+    odd_items = sum(1 for item in existing if not _usable_item(item))
+    if odd_items:
+        sys.stderr.write(
+            f"[memforge-detect] {odd_items} queue item(s) have an id, category or "
+            "folder this tool cannot read; they were kept as they are\n"
+        )
 
-    open_count = sum(1 for item in merged if item.get("status") == "open")
+    open_count = sum(1 for item in merged if _field(item, "status") == "open")
     categories: dict[str, int] = {}
     for item in merged:
-        if item.get("status") == "open":
-            cat = item.get("category", "unknown")
+        if _field(item, "status") == "open":
+            cat = _field(item, "category")
+            if not isinstance(cat, str):
+                cat = "unknown"
             categories[cat] = categories.get(cat, 0) + 1
 
     if args.dry_run:
@@ -701,18 +952,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  new: {added}  already-queued: {skipped}  done: {done_in_existing}")
         by_cat = ", ".join(f"{k}:{v}" for k, v in sorted(categories.items()))
         print(f"  open by category: {by_cat or '(none)'}")
-        return 0
+        return rc
 
     queue_path.parent.mkdir(parents=True, exist_ok=True)
     _write_queue(queue_path, merged)
 
     if args.summary:
         by_cat = ", ".join(f"{k}:{v}" for k, v in sorted(categories.items()))
+        not_checked = (
+            f" Not checked: {', '.join(sorted(unchecked))}." if unchecked else ""
+        )
+        folders_not_checked = (
+            f" Folders not checked: {', '.join(visible(f) for f in report_folders)}."
+            if report_folders
+            else ""
+        )
         print(
-            f"memforge hygiene: {open_count} open findings ({by_cat}). "
+            f"memforge hygiene: {open_count} open findings ({by_cat}).{not_checked}"
+            f"{folders_not_checked} "
             "Run /memforge-curate to review."
         )
-        return 0
+        return rc
 
     print("\n[memforge-detect] done.")
     print(f"  Queue: {queue_path}")
@@ -725,7 +985,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {cat}: {categories[cat]}")
     print()
     print("  Run /memforge-curate to review findings one at a time.")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

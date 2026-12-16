@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from memforge._programs import find_program_outside, git_env
 from memforge.bundle import (
@@ -42,7 +42,7 @@ from memforge.bundle_preflight import _is_within
 from memforge.bundle_store import _repo_toplevel
 from memforge.cli._config import load_config, TIER_ORDER
 from memforge.cli.index_gen import load_preamble
-from memforge.discovery import read_text_no_follow
+from memforge.discovery import read_bytes_no_follow, read_text_no_follow
 from memforge.frontmatter import load_bounded, parse
 
 try:
@@ -457,8 +457,7 @@ def _edit_config(built: Path) -> bool:
                 f"{config_path} is a symbolic link; refusing to edit"
             )
         try:
-            with config_path.open("rb") as f:
-                raw_bytes = f.read()
+            raw_bytes = read_bytes_no_follow(config_path, root=built)
         except OSError as exc:
             raise BuildError(
                 f"cannot read {config_path}: {exc}"
@@ -554,6 +553,132 @@ def _build_index(built: Path, converted: list[tuple[str, Any]]) -> dict[str, str
         ceiling=ceiling,
         existing_root_index=existing_root_index,
     )
+
+
+def convert_tree(
+    built: Path, move_archive: Callable[[], None]
+) -> tuple[list[str], bool]:
+    """Convert the 1.x tree at *built* to the 2.0 form, in place.
+
+    Returns ``(written, archive_moved)``: the folder-relative POSIX paths
+    written or created (unsorted), and whether ``archive/`` was renamed.
+    *move_archive* renames ``archive/`` to ``.archive/``; it is called
+    once, only when ``archive/`` is a real directory, so the caller picks
+    how (a git move inside a worktree, a plain rename in a scratch copy).
+    Raises ``BuildError`` on a conversion that changes a value.
+    """
+    # -- Collect files ---------------------------------------------------
+    files = _file_walk(built)
+    memory_files = _memory_files(built, files)
+
+    # -- uid_to_relpath ---------------------------------------------------
+    uid_map = _uid_to_relpath(memory_files, built)
+
+    # -- Competing claims (only non-archive) -----------------------------
+    topics = _compute_competing_claims(memory_files, built)
+
+    # -- B2 superseded_by paths and B1 conversion ------------------------
+    written: list[str] = []
+    converted_entries: list[tuple[str, Any]] = []
+
+    for relpath, abspath in memory_files:
+        if relpath.startswith("archive/") or relpath.startswith(".archive/"):
+            continue
+        if _skip_dot_folder(relpath):
+            continue
+
+        text = read_text_no_follow(abspath, root=built)
+        fm, body = parse(text)
+        if not fm:
+            # Not a memory with frontmatter; archive-link conversion only.
+            if relpath.casefold().endswith(".md") and not relpath.startswith("archive/"):
+                conv = convert_archive_links(text, relpath, frozenset(files), uid_map)
+                if conv.text != text:
+                    _write_inside(built, relpath, conv.text)
+                    written.append(relpath)
+            continue
+
+        # Compute superseded_by_path for B2.
+        sb_path = _superseded_by_path(fm, uid_map)
+
+        # Competing claim.
+        r = read_memory(fm)
+        topic = r.values.get("decision_topic")
+        competing = bool(isinstance(topic, str) and topic and topic in topics)
+
+        # B1: convert frontmatter.
+        new_fm = to_2_0(fm, superseded_by_path=sb_path, competing_claim=competing)
+        if not values_equal_by_meaning(fm, new_fm):
+            raise BuildError(
+                f"values not equal by meaning after conversion: {relpath}"
+            )
+        text2 = render_canonical(new_fm, body, original=text)
+
+        # B1: archive-link conversion.
+        conv = convert_archive_links(text2, relpath, frozenset(files), uid_map)
+        text3 = conv.text
+
+        # Write only when changed.
+        if text3 != text:
+            _write_inside(built, relpath, text3)
+            written.append(relpath)
+
+        converted_entries.append((relpath, new_fm))
+
+    # -- Every other .md file: archive-link conversion only ---------------
+    for relpath in files:
+        if not relpath.casefold().endswith(".md"):
+            continue
+        if relpath.startswith("archive/") or relpath.startswith(".archive/"):
+            continue
+        if _skip_dot_folder(relpath):
+            continue
+        # Skip memory files already processed.
+        is_memory = any(relpath == mr[0] for mr in memory_files)
+        if is_memory:
+            continue
+
+        abspath = built / relpath
+        if os.path.islink(abspath):
+            continue
+        try:
+            text = read_text_no_follow(abspath, root=built)
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        conv = convert_archive_links(text, relpath, frozenset(files), uid_map)
+        if conv.text != text:
+            _write_inside(built, relpath, conv.text)
+            written.append(relpath)
+
+    # -- D6 archive rename -----------------------------------------------
+    archive_moved = False
+    archive_dir = built / "archive"
+    dot_archive_dir = built / ".archive"
+    if os.path.isdir(archive_dir) and not os.path.islink(archive_dir):
+        move_archive()
+        archive_moved = True
+
+    # -- D14 config ------------------------------------------------------
+    config_changed = _edit_config(built)
+    if config_changed:
+        written.append(".memforge/config.yaml")
+
+    # -- index.md --------------------------------------------------------
+    indexes = _build_index(built, converted_entries)
+    for idx_path, idx_text in indexes.items():
+        target = built / idx_path
+        existing = None
+        if os.path.lexists(target):
+            try:
+                existing = read_text_no_follow(target, root=built)
+            except (OSError, UnicodeDecodeError):
+                pass
+        if idx_text != existing:
+            _write_inside(built, idx_path, idx_text)
+            written.append(idx_path)
+
+    return written, archive_moved
 
 
 # ---------------------------------------------------------------------------
@@ -718,96 +843,7 @@ def build(folder: Path) -> Iterator[BuiltTree]:
         # Ensure the built folder exists.
         built.mkdir(parents=True, exist_ok=True)
 
-        # -- Collect files ---------------------------------------------------
-        files = _file_walk(built)
-        memory_files = _memory_files(built, files)
-
-        # -- uid_to_relpath ---------------------------------------------------
-        uid_map = _uid_to_relpath(memory_files, built)
-
-        # -- Competing claims (only non-archive) -----------------------------
-        topics = _compute_competing_claims(memory_files, built)
-
-        # -- B2 superseded_by paths and B1 conversion ------------------------
-        written: list[str] = []
-        converted_entries: list[tuple[str, Any]] = []
-
-        for relpath, abspath in memory_files:
-            if relpath.startswith("archive/") or relpath.startswith(".archive/"):
-                continue
-            if _skip_dot_folder(relpath):
-                continue
-
-            text = read_text_no_follow(abspath, root=built)
-            fm, body = parse(text)
-            if not fm:
-                # Not a memory with frontmatter; archive-link conversion only.
-                if relpath.casefold().endswith(".md") and not relpath.startswith("archive/"):
-                    conv = convert_archive_links(text, relpath, frozenset(files), uid_map)
-                    if conv.text != text:
-                        _write_inside(built, relpath, conv.text)
-                        written.append(relpath)
-                continue
-
-            # Compute superseded_by_path for B2.
-            sb_path = _superseded_by_path(fm, uid_map)
-
-            # Competing claim.
-            r = read_memory(fm)
-            topic = r.values.get("decision_topic")
-            competing = bool(isinstance(topic, str) and topic and topic in topics)
-
-            # B1: convert frontmatter.
-            new_fm = to_2_0(fm, superseded_by_path=sb_path, competing_claim=competing)
-            if not values_equal_by_meaning(fm, new_fm):
-                raise BuildError(
-                    f"values not equal by meaning after conversion: {relpath}"
-                )
-            text2 = render_canonical(new_fm, body, original=text)
-
-            # B1: archive-link conversion.
-            conv = convert_archive_links(text2, relpath, frozenset(files), uid_map)
-            text3 = conv.text
-
-            # Write only when changed.
-            if text3 != text:
-                _write_inside(built, relpath, text3)
-                written.append(relpath)
-
-            converted_entries.append((relpath, new_fm))
-
-        # -- Every other .md file: archive-link conversion only ---------------
-        for relpath in files:
-            if not relpath.casefold().endswith(".md"):
-                continue
-            if relpath.startswith("archive/") or relpath.startswith(".archive/"):
-                continue
-            if _skip_dot_folder(relpath):
-                continue
-            # Skip memory files already processed.
-            is_memory = any(relpath == mr[0] for mr in memory_files)
-            if is_memory:
-                continue
-
-            abspath = built / relpath
-            if os.path.islink(abspath):
-                continue
-            try:
-                text = read_text_no_follow(abspath, root=built)
-            except (OSError, UnicodeDecodeError):
-                continue
-
-            conv = convert_archive_links(text, relpath, frozenset(files), uid_map)
-            if conv.text != text:
-                _write_inside(built, relpath, conv.text)
-                written.append(relpath)
-
-        # -- D6 archive rename -----------------------------------------------
-        archive_moved = False
-        archive_dir = built / "archive"
-        dot_archive_dir = built / ".archive"
-        if os.path.isdir(archive_dir) and not os.path.islink(archive_dir):
-            # git mv inside the worktree.
+        def _git_move_archive() -> None:
             if folder_rel == ".":
                 archive_git_src = "archive"
                 archive_git_dst = ".archive"
@@ -815,26 +851,8 @@ def build(folder: Path) -> Iterator[BuiltTree]:
                 archive_git_src = f"{folder_rel}/archive"
                 archive_git_dst = f"{folder_rel}/.archive"
             _git(git, wt_path, "mv", "--", archive_git_src, archive_git_dst)
-            archive_moved = True
 
-        # -- D14 config ------------------------------------------------------
-        config_changed = _edit_config(built)
-        if config_changed:
-            written.append(".memforge/config.yaml")
-
-        # -- index.md --------------------------------------------------------
-        indexes = _build_index(built, converted_entries)
-        for idx_path, idx_text in indexes.items():
-            target = built / idx_path
-            existing = None
-            if os.path.lexists(target):
-                try:
-                    existing = read_text_no_follow(target, root=built)
-                except (OSError, UnicodeDecodeError):
-                    pass
-            if idx_text != existing:
-                _write_inside(built, idx_path, idx_text)
-                written.append(idx_path)
+        written, archive_moved = convert_tree(built, _git_move_archive)
 
         # -- Stage -----------------------------------------------------------
         if folder_rel == ".":

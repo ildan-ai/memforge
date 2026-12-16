@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 from pathlib import Path
 from typing import Any, Optional
 
@@ -39,7 +41,7 @@ def _default_spec_version() -> str:
     from the package (not a hardcoded literal) so the default cannot drift
     STALE behind the shipping package (closes config-03).
     """
-    fallback = "2.0.1"
+    fallback = "2.0.2"
     try:
         from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
@@ -149,9 +151,46 @@ def find_config_path(start: Optional[Path] = None) -> Optional[Path]:
     here = (start or Path.cwd()).resolve()
     for directory in [here, *here.parents]:
         candidate = directory / ".memforge" / "config.yaml"
-        if os.path.isfile(candidate) or access_error(candidate):
+        # Any entry of that name is the store's config, whatever it is: a
+        # folder, a link to nothing or a pipe is a config that cannot be used,
+        # not a reason to apply the one in a folder above.
+        if os.path.lexists(candidate) or access_error(candidate):
             return candidate
     return None
+
+
+def _read_config(start: Optional[Path]) -> tuple[dict[str, Any], Optional[str]]:
+    """The merged config for ``start`` and, when a config file is there but
+    cannot be used, why. A problem always comes with the default config."""
+    path = find_config_path(start)
+    if path is None:
+        return _merge_defaults({}), None
+    if yaml is None:
+        return _merge_defaults({}), f"cannot read {path}: PyYAML is not installed"
+    # The bounded loader, as for frontmatter: the config lives in the store,
+    # so a synced store can carry one built to stop the tools that read it.
+    # One byte past the limit is enough to know a file is over it.
+    from memforge.frontmatter import MAX_FRONTMATTER_BYTES, load_bounded
+
+    try:
+        # Opened without blocking and checked once opened, so a pipe put where
+        # the config should be cannot hold the tool, whatever happens between
+        # a check and the open.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return _merge_defaults({}), f"cannot read {path}: not a regular file"
+            head = f.read(MAX_FRONTMATTER_BYTES + 1)
+        if len(head) > MAX_FRONTMATTER_BYTES:
+            raise yaml.YAMLError(f"over the {MAX_FRONTMATTER_BYTES}-byte limit")
+        raw = load_bounded(head.decode("utf-8")) or {}
+    except OSError as exc:
+        return _merge_defaults({}), f"cannot read {path}: {exc.strerror or exc}"
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        return _merge_defaults({}), f"cannot parse {path}: {exc}"
+    if not isinstance(raw, dict):
+        return _merge_defaults({}), f"cannot parse {path}: not a mapping"
+    return _merge_defaults(raw), None
 
 
 def load_config(start: Optional[Path] = None) -> dict[str, Any]:
@@ -172,35 +211,69 @@ def load_config(start: Optional[Path] = None) -> dict[str, Any]:
     protect. When a privileged-class pattern lands, the scan-time floor activates
     and re-enables the cross-check regardless of the config disable.
     """
-    if yaml is None:
-        return _merge_defaults({})
+    cfg, problem = _read_config(start)
+    if problem is not None and yaml is not None:
+        import sys as _sys
+
+        _sys.stderr.write(f"warning: {problem}; using the default config\n")
+    return cfg
+
+
+def audit_limits(cfg: dict[str, Any]) -> tuple[int, int, Optional[str]]:
+    """The recall limits the audit applies, from a merged config, and the
+    problem with them if a value cannot be read as a whole number (8, 8.0 and
+    "8" are read as 8; a list, a mapping or text that is not a number is not). With a problem the
+    limits are the defaults, so one store's bad number is that store's
+    violation and never stops the audit of the others."""
+    defaults = _merge_defaults({}).get("recall", {})
+    recall = cfg.get("recall", {})
+    if not isinstance(recall, dict):
+        recall = {}
+    try:
+        return (
+            int(recall.get("max_always_count", defaults["max_always_count"])),
+            int(recall.get("max_always_description_chars", defaults["max_always_description_chars"])),
+            None,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return (
+            int(defaults["max_always_count"]),
+            int(defaults["max_always_description_chars"]),
+            "recall.max_always_count and recall.max_always_description_chars must be whole numbers",
+        )
+
+
+def _major(version: object) -> Optional[int]:
+    match = re.match(r"\s*(\d+)", str(version))
+    return int(match.group(1)) if match else None
+
+
+def load_store_config(start: Optional[Path] = None) -> tuple[dict[str, Any], Optional[str]]:
+    """The config for the store at ``start`` and the problem with it, if any.
+
+    A caller that gates on the config must not let a broken one weaken the
+    gate. The problem is None for a missing config and for a usable one. It
+    is a text for a config that cannot be read, cannot be parsed, is over the
+    size limit, or names a ``spec_version`` newer than this tool understands.
+    With a problem the config returned is the defaults, which keep every
+    check on, never the values the broken file may have held.
+    """
+    cfg, problem = _read_config(start)
+    if problem is not None:
+        return cfg, problem
     path = find_config_path(start)
     if path is None:
-        return _merge_defaults({})
-    # The bounded loader, as for frontmatter: the config lives in the store,
-    # so a synced store can carry one built to stop the tools that read it.
-    # One byte past the limit is enough to know a file is over it.
-    from memforge.frontmatter import MAX_FRONTMATTER_BYTES, load_bounded
-
-    try:
-        with path.open("rb") as f:
-            head = f.read(MAX_FRONTMATTER_BYTES + 1)
-        if len(head) > MAX_FRONTMATTER_BYTES:
-            raise yaml.YAMLError(f"over the {MAX_FRONTMATTER_BYTES}-byte limit")
-        raw = load_bounded(head.decode("utf-8")) or {}
-    except OSError as exc:
-        import sys as _sys
-
-        _sys.stderr.write(f"warning: cannot read {path}: {exc}; using the default config\n")
-        return _merge_defaults({})
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        import sys as _sys
-
-        _sys.stderr.write(f"warning: cannot parse {path}: {exc}; using the default config\n")
-        return _merge_defaults({})
-    if not isinstance(raw, dict):
-        return _merge_defaults({})
-    return _merge_defaults(raw)
+        return cfg, None
+    # Only a file that was found and parsed can name a version; the default
+    # config carries this tool's own, which is never newer.
+    seen, own = _major(cfg.get("spec_version")), _major(_default_spec_version())
+    if seen is not None and own is not None and seen > own:
+        defaults = _merge_defaults({})
+        return defaults, (
+            f"{path}: spec_version {cfg.get('spec_version')} is newer than this tool "
+            f"({_default_spec_version()}); its settings are not applied"
+        )
+    return cfg, None
 
 
 def default_sensitivity_ceiling(folder: Path, section: str) -> Optional[str]:

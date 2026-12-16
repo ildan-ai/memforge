@@ -141,11 +141,11 @@ def test_one_x_golden_is_unchanged():
 
 
 # ---------------------------------------------------------------------------
-# memory_folder_files archive skipping
+# memory_folder_files archive listing
 # ---------------------------------------------------------------------------
 
 
-def test_memory_folder_files_skips_both_archive_names(tmp_path, monkeypatch):
+def test_memory_folder_files_lists_archive_files(tmp_path, monkeypatch):
     store = tmp_path / "store"
     for rel in ("a.md", "archive/b.md", ".archive/c.md", "sub/d.md"):
         target = store / rel
@@ -156,7 +156,7 @@ def test_memory_folder_files_skips_both_archive_names(tmp_path, monkeypatch):
     names = sorted(
         p.relative_to(store).as_posix() for p, _root in dlp_scan.memory_folder_files()
     )
-    assert names == ["a.md", "sub/d.md"]
+    assert names == [".archive/c.md", "a.md", "archive/b.md", "sub/d.md"]
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +181,7 @@ def test_cli_blocks_a_mislabelled_two_oh_store(tmp_path, monkeypatch, capsys):
     assert "sensitivity_label_mismatch" in out
 
 
-def test_cli_does_not_scan_dot_archive_as_live(tmp_path, monkeypatch, capsys):
+def test_cli_scans_dot_archive_but_does_not_judge_its_label(tmp_path, monkeypatch, capsys):
     store = tmp_path / "store"
     store.mkdir(parents=True, exist_ok=True)
     (store / "ok.md").write_text(
@@ -201,4 +201,4 @@ def test_cli_does_not_scan_dot_archive_as_live(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "sensitivity_label_mismatch" not in out
-    assert "old.md" not in out
+    assert "aws_arn" in out and "old.md" in out
