@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -274,6 +275,20 @@ def emit_markdown(folder: Path, clusters: list[list[FileRec]], min_size: int) ->
     return "\n".join(lines) + "\n"
 
 
+def clusters_as_records(folder: Path, clusters: list[list[FileRec]], min_size: int) -> list[dict]:
+    """The eligible clusters of one folder as plain records for --json."""
+    eligible = [c for c in clusters if len(c) >= min_size]
+    return [
+        {
+            "folder": str(folder),
+            "slug": suggest_slug(group),
+            "members": sorted(f.name for f in group),
+            "topics": common_topic_tags(group),
+        }
+        for group in sorted(eligible, key=lambda g: -len(g))
+    ]
+
+
 def _suggested_why(group: list[FileRec], common_tokens: list[str], common_topics: list[str]) -> str:
     parts: list[str] = []
     parts.append(f"Cluster of {len(group)} files")
@@ -327,6 +342,15 @@ def main() -> int:
         default=5,
         help="Minimum cluster size to surface (default 5; matches Phase 2 D1)",
     )
+    p.add_argument(
+        "--json",
+        dest="json_out",
+        action="store_true",
+        help=(
+            "Emit the candidate clusters as one JSON list of "
+            "{folder, slug, members, topics} records instead of markdown."
+        ),
+    )
     args = p.parse_args()
 
     folders = [Path(x).resolve() for x in args.path] if args.path else default_paths()
@@ -335,6 +359,7 @@ def main() -> int:
         return 2
 
     rc = 0
+    records: list[dict] = []
     for folder in folders:
         err = access_error(folder)
         if err is not None:
@@ -346,11 +371,18 @@ def main() -> int:
             continue
         files = discover_top_level(folder)
         if not files:
+            if args.json_out:
+                continue
             sys.stdout.write(f"# {folder}\n\n(no top-level files)\n\n")
             continue
         clusters = cluster(files, args.threshold)
+        if args.json_out:
+            records.extend(clusters_as_records(folder, clusters, args.min_size))
+            continue
         sys.stdout.write(emit_markdown(folder, clusters, args.min_size))
         sys.stdout.write("\n")
+    if args.json_out:
+        sys.stdout.write(json.dumps(records, indent=2) + "\n")
     return rc
 
 

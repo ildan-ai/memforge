@@ -315,11 +315,12 @@ def test_dlp_is_clean_on_both(migrated) -> None:
     assert two["dlp"][1] == one["dlp"][1]
 
 
-def test_dlp_scans_every_live_memory_and_no_archive(migrated) -> None:
+def test_dlp_scans_every_live_memory_and_the_archive(migrated) -> None:
     one, two, _ = migrated
     live = [p for p in one["dlp_files"] if not p.startswith("archive/")]
     assert live, "the 1.x scan found no memory files"
-    assert not any(p.startswith(".archive/") for p in two["dlp_files"])
+    assert any(p.startswith("archive/") for p in one["dlp_files"])
+    assert any(p.startswith(".archive/") for p in two["dlp_files"])
     assert set(live) <= set(two["dlp_files"])
 
 

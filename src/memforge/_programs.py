@@ -165,8 +165,21 @@ GIT_LOCAL_ENV_VARS = (
 
 def git_env() -> dict[str, str]:
     """The caller's environment without the repository-local git variables,
-    for a git command that must act on the repository it names with `-C`."""
-    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+    for a git command that must act on the repository it names with `-C`.
+
+    Two more settings keep a read from acting on the repository. `core.fsmonitor`
+    names a program git runs on any command that reads the index, and the store's
+    own git config can set it, so it is switched off for every command this
+    package starts. `GIT_OPTIONAL_LOCKS=0` stops `git status` from refreshing and
+    rewriting the index, so a read leaves the repository as it found it."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+    env.update({
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.fsmonitor",
+        "GIT_CONFIG_VALUE_0": "false",
+    })
+    return env
 
 
 def find_program_outside(name: str, *folders: Path) -> str | None:

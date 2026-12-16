@@ -11,7 +11,7 @@ MemForge 1.0 drops its own key system. Trust in a shared store now comes from si
 - Per-memory `signature` blocks and `identity` values.
 - Agent-session attestations, sender sequences and recovery secrets.
 
-`memforge sync` reads none of them. You can leave the files in place or delete them in a normal commit. Nothing breaks either way.
+`memforge sync` reads none of them. You can leave the files in place or delete them in a normal commit. Nothing breaks either way, with one exception: from 2.0.2, `memory-dlp-scan --memory-folders` reads every file, and it reports the key material in a leftover registry. Delete the file if you run that scan with `--strict`.
 
 ## What stays in your files
 

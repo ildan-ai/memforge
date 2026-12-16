@@ -544,6 +544,7 @@ def test_detect_secrets_not_installed_stays_a_warning(tmp_path, monkeypatch, cap
 
     assert rc == 0
     assert "DLP: clean (0 findings)" in out
+    assert "pattern scan only, deep scan not installed" in out
     assert "detect-secrets not on PATH" in err
 
 
