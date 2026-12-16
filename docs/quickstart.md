@@ -111,11 +111,11 @@ memforge okf-check .
 memforge okf-project .
 ```
 
-To share memories, export them. The export carries only public memories unless you say otherwise, and it checks what it wrote before it finishes:
+To share memories, export them. The export carries only public memories unless you say otherwise, and it checks what it wrote before it finishes. A public export scans for secrets first and needs the `dlp` extra: `pip install 'ildan-memforge[dlp]'` (the same name works with `pipx install`). Run it from the store, with a destination outside the store's git repository:
 
 ```bash
-memforge export --okf --to ./my-share
-memforge okf-check ./my-share
+memforge export --okf --path . --to ../my-share
+memforge okf-check ../my-share
 ```
 
 Don't point a tool that uploads, syncs or publishes bundles at the store itself. The `sensitivity` and `access` labels are metadata MemForge honors, not locks other tools honor.

@@ -41,10 +41,12 @@ import os
 import posixpath
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from memforge._programs import find_program_outside
+from memforge._terminal import visible
 from memforge._sync_verify import LIST_DIR, LIST_FILES
 from memforge.bundle_build import (
     BuildError,
@@ -56,13 +58,20 @@ from memforge.bundle_build import (
     _folder_rel,
     _memory_files,
     build,
+    convert_tree,
 )
+from memforge.bundle_linkcheck import LinkFailure, check_links
 from memforge.bundle_migrate import FolderFormatError, folder_format
-from memforge.bundle_preflight import PreflightError, audit_blockers_1x, preflight
+from memforge.bundle_preflight import (
+    PreflightError,
+    _head_tree,
+    audit_blockers_1x,
+    preflight,
+)
 from memforge.bundle_verify import verify_and_commit
 from memforge.bundle_store import _repo_toplevel, write_lock
 from memforge.cli._config import load_config
-from memforge.discovery import read_text_no_follow, write_text_inside
+from memforge.discovery import read_bytes_no_follow, read_text_no_follow, write_text_inside
 from memforge.frontmatter import MAX_FRONTMATTER_BYTES, load_bounded, parse
 
 try:
@@ -185,8 +194,9 @@ def _migrate_auto(folder: Path) -> str:
         return "invalid"
 
     try:
-        with open(path, "rb") as f:
-            head = f.read(MAX_FRONTMATTER_BYTES + 1)
+        # The shared reader: it never waits on a pipe and refuses what is not
+        # a regular file, so a pipe in the config's place is "invalid".
+        head = read_bytes_no_follow(path, limit=MAX_FRONTMATTER_BYTES + 1, root=folder)
     except OSError:
         return "invalid"
     if len(head) > MAX_FRONTMATTER_BYTES:
@@ -265,6 +275,103 @@ def _has_signer_list(git: str, top: Path, folder: Path) -> bool:
     return False
 
 
+LINK_REPORT_CAP = 10
+
+
+def format_link_failures(items: Sequence[tuple[str, int | None, str]]) -> str:
+    """Text that names unresolved links: a count line, then one line per link.
+
+    Each item is ``(path, line, detail)`` where detail reads ``kind target: reason``.
+    At most ``LINK_REPORT_CAP`` links are listed; a final ``and K more`` line
+    gives the rest.  Every field comes from a memory file, so each goes through
+    ``visible``.
+    """
+    count = len(items)
+    lines = [f"{count} unresolved link" + ("" if count == 1 else "s")]
+    for path, line, detail in items[:LINK_REPORT_CAP]:
+        where = visible(path) if line is None else f"{visible(path)}:{line}"
+        lines.append(f"{where} {visible(detail)}")
+    if count > LINK_REPORT_CAP:
+        lines.append(f"and {count - LINK_REPORT_CAP} more")
+    return "\n".join(lines)
+
+
+def _frontmatter_line_counts(tree: Path) -> dict[str, int]:
+    """Map each .md file under *tree* to the number of lines its frontmatter occupies.
+
+    Zero for a file with no frontmatter or with an unreadable one.  Uses
+    ``_file_walk``, ``read_text_no_follow(tree / relpath, root=tree)`` and
+    ``parse``; a file that cannot be read (OSError, UnicodeDecodeError) is skipped.
+    The count is ``text.count("\n")`` over the part of the LF-normalized text
+    (``text.replace("\r\n", "\n").replace("\r", "\n")``) that comes before the
+    body ``parse`` returns, when ``parse`` returned a non-empty mapping.
+    """
+    counts: dict[str, int] = {}
+    for relpath in _file_walk(tree):
+        if not relpath.casefold().endswith(".md"):
+            continue
+        try:
+            text = read_text_no_follow(tree / relpath, root=tree)
+        except (OSError, UnicodeDecodeError):
+            continue
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        fm, body = parse(normalized)
+        if not fm:
+            counts[relpath] = 0
+            continue
+        if body:
+            counts[relpath] = normalized[: len(normalized) - len(body)].count("\n")
+        else:
+            counts[relpath] = normalized.count("\n")
+    return counts
+
+
+def link_failures(folder: Path) -> tuple[LinkFailure, ...]:
+    """The links the migration of *folder* would leave unresolved.
+
+    Reads only the HEAD commit, the tree the real run builds from: the
+    links are checked on a private scratch copy that goes through the same
+    conversion (``convert_tree``, with a plain rename of ``archive/`` to
+    ``.archive/``) and the same index generation as the real run, so a link
+    the build rewrites or turns into text is not reported.  Never writes to
+    *folder*; never runs the history audit.  Returns an empty tuple when
+    there is no HEAD commit to read.  Raises ``BuildRefused`` with the code
+    the real run would report (``build_error`` or ``memory_md_failed``) when
+    the conversion or the index generator fails on the copy.  Line
+    numbers are those of the file as committed: the build rewrites the
+    frontmatter, so each reported line is moved back by the change in the
+    frontmatter's length.  ``PreflightError`` from the copy propagates.
+    """
+    with _head_tree(folder) as head:
+        if head is None:
+            return ()
+        tree, _ = head
+        before = _frontmatter_line_counts(tree)
+        try:
+            convert_tree(tree, lambda: os.rename(tree / "archive", tree / ".archive"))
+        except (BuildError, OSError) as exc:
+            raise BuildRefused("build_error", str(exc)[:200]) from None
+        problem = _run_index_gen(tree)
+        if problem is not None:
+            raise BuildRefused("memory_md_failed", problem)
+        after = _frontmatter_line_counts(tree)
+        found = check_links(tree)
+    moved = [
+        dataclasses.replace(
+            f,
+            line=max(1, f.line - (after.get(f.path, 0) - before.get(f.path, 0))),
+        )
+        for f in found
+    ]
+    return tuple(sorted(moved, key=lambda f: (f.path, f.line, f.kind, f.target)))
+
+
+def _link_refusal(failures: Sequence[LinkFailure]) -> Refusal:
+    """The ``unresolved_link`` refusal that names *failures*."""
+    items = [(f.path, f.line, f"{f.kind} {f.target}: {f.reason}") for f in failures]
+    return Refusal("unresolved_link", format_link_failures(items))
+
+
 # ---------------------------------------------------------------------------
 # Planning
 # ---------------------------------------------------------------------------
@@ -274,7 +381,9 @@ def plan_migration(folder: Path, *, with_preflight: bool = True) -> Plan:
     """Build the read-only migration plan for *folder*.
 
     With ``with_preflight=False`` the preflight step is skipped, which keeps
-    a cheap gate cheap when a caller only needs the early refusals.
+    a cheap gate cheap when a caller only needs the early refusals.  The
+    link check (``link_failures``) belongs to the preflight and is skipped
+    with it.
     Never writes a file and never creates a worktree.  Each step returns
     early: the Plan carries the values known so far, with zero memory counts,
     ``archive_present`` False, ``shared`` False, and the ``auto`` value from
@@ -382,6 +491,23 @@ def plan_migration(folder: Path, *, with_preflight: bool = True) -> Plan:
             seen.add(key)
             unique.append(refusal)
     refusals = unique
+
+    # e2. Links the build would leave unresolved.  The real run fails on these
+    # only after an hour of verification on a long history; the copy of the
+    # HEAD tree that finds them takes seconds.  An existing .archive or a
+    # preflight error already stops the run, so the copy is not built then.
+    if with_preflight and not any(
+        r.code in ("archive_target_exists", "preflight_error") for r in refusals
+    ):
+        try:
+            failed = link_failures(folder)
+        except PreflightError as exc:
+            refusals.append(Refusal("preflight_error", str(exc)[:200]))
+        except BuildRefused as exc:
+            refusals.append(Refusal(exc.code, str(exc)[:200]))
+        else:
+            if failed:
+                refusals.append(_link_refusal(failed))
 
     # f. Memory counts, live and archived.
     files = _file_walk(folder)
@@ -492,6 +618,27 @@ def _status_map(git: str, top: Path) -> dict[str, str]:
         path = record[3:].decode("utf-8", errors="replace")
         result[path] = record[:2].decode("utf-8", errors="replace")
     return result
+
+
+def uncommitted_changes(folder: Path) -> int | None:
+    """How many files under *folder* differ from the last commit (changed,
+    added or untracked), or None when that cannot be read. The plan and the
+    build read the last commit, so these are not part of either."""
+    git = find_program_outside("git", folder)
+    if git is None:
+        return None
+    try:
+        top = _repo_toplevel(git, folder)
+        if top is None:
+            return None
+        rel = _folder_rel(folder, top)
+        prefix = "" if rel == "." else rel.rstrip("/") + "/"
+        return sum(
+            1 for path in _status_map(git, top)
+            if path.startswith(prefix) and not path.startswith(prefix + ".memforge/")
+        )
+    except (BuildError, OSError):
+        return None
 
 
 def _touched_paths(git: str, top: Path, base: str, commit: str) -> list[str]:
@@ -812,6 +959,38 @@ def _built_changes(git: str, built: BuiltTree) -> list[str]:
     return sorted(found)
 
 
+def _run_index_gen(folder: Path) -> str | None:
+    """Run the 2.0 index generator on *folder*.
+
+    Returns None on success, else a short problem text (possibly empty).
+    """
+    # Imported here: the generator's module is a call site of the automatic
+    # migration in this module, so a top-level import would be circular.
+    from memforge.cli import index_gen
+
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = index_gen.process(folder, "write")
+    except Exception as exc:
+        return type(exc).__name__
+    # The generator's write lock leaves its file behind.  Staging the folder
+    # again would commit it, so a lock file that cannot be removed stops the step.
+    lock = os.path.join(folder, ".memforge", "write.lock")
+    if os.path.isfile(lock):
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+    if os.path.lexists(lock):
+        return "write_lock_left"
+    if rc != 0:
+        first = next((ln for ln in err.getvalue().splitlines() if ln.strip()), "")
+        return first[:200]
+    return None
+
+
 def _regenerate_memory_md(
     git: str, built: BuiltTree
 ) -> tuple[BuiltTree | None, str]:
@@ -829,30 +1008,9 @@ def _regenerate_memory_md(
     stays in the commit the pre-migration tag marks.  A MEMORY.md that git
     would not commit fails the step.
     """
-    # Imported here: the generator's module is a call site of the automatic
-    # migration in this module, so a top-level import would be circular.
-    from memforge.cli import index_gen
-
-    out = io.StringIO()
-    err = io.StringIO()
-    try:
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = index_gen.process(built.folder, "write")
-    except Exception as exc:
-        return None, type(exc).__name__
-    # The generator's write lock leaves its file behind.  Staging the folder
-    # again would commit it, so a lock file that cannot be removed stops the step.
-    lock = os.path.join(built.folder, ".memforge", "write.lock")
-    if os.path.isfile(lock):
-        try:
-            os.unlink(lock)
-        except OSError:
-            pass
-    if os.path.lexists(lock):
-        return None, "write_lock_left"
-    if rc != 0:
-        first = next((ln for ln in err.getvalue().splitlines() if ln.strip()), "")
-        return None, first[:200]
+    problem = _run_index_gen(built.folder)
+    if problem is not None:
+        return None, problem
     changed = _built_changes(git, built)
     # Stage the whole folder again, as the build did: with core.autocrlf a file
     # the generator rewrote with other line ends reads as modified to git until
@@ -905,6 +1063,11 @@ class Outcome:
     attempted: bool = False
 
 
+# Refusals the plan raises from its scratch build.  They cost real work, so
+# the automatic backoff counts them like a failed build.
+_SCRATCH_BUILD_CODES = frozenset({"unresolved_link", "memory_md_failed", "build_error"})
+
+
 def migrate(
     folder: Path,
     *,
@@ -935,7 +1098,9 @@ def migrate(
                 "release, then pass the confirmation flag",
             )
     if reason is not None:
-        return Outcome(False, reason.code, reason.detail)
+        return Outcome(
+            False, reason.code, reason.detail, attempted=reason.code in _SCRATCH_BUILD_CODES
+        )
 
     git = find_program_outside("git", folder)
     if git is None:
@@ -953,13 +1118,25 @@ def migrate(
                 built = regenerated
                 result = verify_and_commit(built)
                 if result.commit is None:
-                    # Sorted unique codes, at most five: the notice stays one
-                    # line and the full list is in the failure records.
+                    # Sorted unique codes, at most five, then the unresolved
+                    # links, capped: the notice stays short and the full list
+                    # is in the failure records.
                     codes = sorted({f.code for f in result.failures})
+                    detail = ", ".join(codes[:5])
+                    unresolved = sorted(
+                        (
+                            (f.path, f.line, f.detail)
+                            for f in result.failures
+                            if f.code == "unresolved_link"
+                        ),
+                        key=lambda item: (item[0], item[1] or 0, item[2]),
+                    )
+                    if unresolved:
+                        detail += "\n" + format_link_failures(unresolved)
                     outcome = Outcome(
                         False,
                         "verify_failed",
-                        ", ".join(codes[:5]),
+                        detail,
                         attempted=True,
                     )
                 else:

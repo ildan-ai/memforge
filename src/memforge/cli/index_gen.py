@@ -175,13 +175,9 @@ def extract_topic(tags: list) -> Optional[str]:
 
 def _access_labels(fm: dict) -> list[str]:
     """The `access` labels of a memory, lowercased; a string may hold several
-    separated by commas."""
-    access_raw = fm.get("access", "") or ""
-    if isinstance(access_raw, list):
-        return [str(a).strip().lower() for a in access_raw if str(a).strip()]
-    if isinstance(access_raw, str):
-        return [a.strip().lower() for a in access_raw.split(",") if a.strip()]
-    return [str(access_raw).strip().lower()] if str(access_raw).strip() else []
+    separated by commas. One reading shared with recall, lint and dedup: a value
+    that is present but not text, or a list of text, gives the unreadable label."""
+    return _recall._access_labels(fm.get("access"))
 
 
 # Subtrees no reader treats as live memory: both archive names, git and the config folder.
@@ -416,6 +412,10 @@ def _viewer_may_read(
     one function, so they cannot disagree about a memory."""
     if viewer_tier is None and not viewer_teams:
         return True
+    # An unreadable access value is restricted for every viewer: no tier or team
+    # unlocks it, whatever other labels sit beside it.
+    if _recall._UNREADABLE_ACCESS_LABEL in [lbl.strip().lower() for lbl in access_labels]:
+        return False
     viewer_rank = (
         ACCESS_TIER_RANK.get(viewer_tier.lower(), None)
         if viewer_tier
@@ -432,19 +432,19 @@ def _viewer_may_read(
     team_labels = [lbl for lbl in labels if is_team_label(lbl)]
     tier_labels = [lbl for lbl in labels if not is_team_label(lbl)]
 
-    # Hierarchical gate: pass when any tier label is at or below viewer_rank.
+    # Hierarchical gate: every tier label must be at or below viewer_rank. An
+    # open label beside a restricting one does not cancel it, and a label no
+    # tier knows restricts, as it does in recall.
     if tier_labels:
         ranks = [access_label_rank(lbl) for lbl in tier_labels]
-        ranks = [r for r in ranks if r is not None]
-        if not ranks:
-            # All tier labels unrecognized -> default-deny.
+        if any(r is None for r in ranks):
             return False
         if viewer_rank is None:
             # Tier label present but viewer didn't specify --viewer-tier:
             # be conservative and require the team gate (if any) to pass.
             tier_pass = False
         else:
-            tier_pass = any(r <= viewer_rank for r in ranks)
+            tier_pass = all(r <= viewer_rank for r in ranks)
     else:
         # No tier labels -> tier gate doesn't restrict; only team gate matters.
         tier_pass = True
@@ -1463,7 +1463,8 @@ def main() -> int:
         default=None,
         help=(
             "RBAC: filter MEMORY.md output by viewer hierarchical tier. "
-            "Files with access label > viewer tier are excluded. "
+            "Files with access label > viewer tier are excluded, and so is a file "
+            "whose access value cannot be read as labels. "
             "When unset, no RBAC filter applies (operator default)."
         ),
     )

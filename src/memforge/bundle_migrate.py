@@ -10,7 +10,9 @@ check.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -127,9 +129,17 @@ def folder_format(folder: Path) -> str:
     config_path = folder / ".memforge" / "config.yaml"
 
     try:
-        with config_path.open("rb") as f:
+        # Opened without blocking and checked once opened: a pipe put where the
+        # config should be must not hold the tool, and a link to nothing is a
+        # config that cannot be read, not a missing one.
+        fd = os.open(config_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise FolderFormatError(f"cannot read {config_path}: not a regular file")
             head = f.read(MAX_FRONTMATTER_BYTES + 1)
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.islink(config_path):
+            raise FolderFormatError(f"cannot read {config_path}: {exc}") from exc
         return "1.x"
     except OSError as exc:
         raise FolderFormatError(

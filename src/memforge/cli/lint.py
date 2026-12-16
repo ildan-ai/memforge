@@ -52,6 +52,7 @@ from memforge.recall import (
     _build_synonym_rev,
     _iter_memory_files,
     _normalize_tokens,
+    _sensitivity_label,
     _sensitivity_ok,
     build_index,
     load_synonyms,
@@ -85,7 +86,7 @@ def cloud_egress_eligible(fm: dict) -> Optional[str]:
     access: [counsel]), excludes the memory from cloud egress. Local dispatch is
     NOT gated here: a local model never leaves the box, so the sensitivity/access
     egress posture applies only to the cloud path (caller decides)."""
-    sens = str(fm.get("sensitivity") or "internal").lower()
+    sens = _sensitivity_label(fm.get("sensitivity"))
     if not _sensitivity_ok(sens, CLOUD_SENSITIVITY_CEILING):
         return "sensitivity_above_ceiling"
     # No viewer-team authorization is plumbed through lint, so any restricting

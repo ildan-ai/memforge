@@ -14,9 +14,23 @@ import os
 import sys
 from pathlib import Path
 
-from memforge._terminal import terminal_safe
+from memforge._terminal import terminal_safe, visible
 from memforge.bundle_revert import plan_revert, revert
-from memforge.migrate import auto_refusal, migrate, plan_migration
+from memforge.migrate import auto_refusal, migrate, plan_migration, uncommitted_changes
+
+
+# Codes whose detail is a list built from clean lines, one item per line. The
+# detail of any other code can quote a name or text from the store, so it is
+# one line with every control character, newline included, shown as an escape.
+_LIST_CODES = frozenset({"unresolved_link", "verify_failed"})
+
+
+def _detail_lines(code: str, detail: str) -> tuple[str, list[str]]:
+    """The first line of a detail and the list lines after it, all safe to print."""
+    if code not in _LIST_CODES:
+        return visible(detail), []
+    first, _, rest = detail.partition("\n")
+    return visible(first), [visible(line) for line in rest.splitlines()]
 
 
 @terminal_safe
@@ -88,6 +102,12 @@ def _dry_run(folder: Path, args: argparse.Namespace) -> int:
             )
         return 1
     print(f"memories: {plan.live_memories} live, {plan.archived_memories} archived")
+    pending = uncommitted_changes(folder)
+    if pending:
+        print(
+            f"note: {pending} uncommitted change(s) in this folder; this plan reads the "
+            "last commit, and the real run refuses to overwrite them"
+        )
     if plan.archive_present:
         print("archive folder: archive/ would become .archive/")
     else:
@@ -113,10 +133,13 @@ def _dry_run(folder: Path, args: argparse.Namespace) -> int:
         return 0
     print("manual migration: blocked")
     for refusal in plan.refusals:
-        if refusal.detail:
-            print(f"  {refusal.code}: {refusal.detail}")
+        first, rest = _detail_lines(refusal.code, refusal.detail)
+        if first:
+            print(f"  {refusal.code}: {first}")
         else:
             print(f"  {refusal.code}")
+        for line in rest:
+            print(f"    {line}")
     return 1
 
 
@@ -135,8 +158,11 @@ def _run(folder: Path, args: argparse.Namespace) -> int:
     if outcome.code == "already_2_0":
         print("nothing to migrate: this folder is already in MemForge 2.0 form.")
         return 0
-    detail = f": {outcome.detail}" if outcome.detail else ""
-    print(f"memforge migrate: not migrated ({outcome.code}){detail}", file=sys.stderr)
+    first, rest = _detail_lines(outcome.code, outcome.detail)
+    shown = f": {first}" if first else ""
+    print(f"memforge migrate: not migrated ({outcome.code}){shown}", file=sys.stderr)
+    for line in rest:
+        print(f"  {line}", file=sys.stderr)
     print(
         "run memforge migrate --dry-run for the plan",
         file=sys.stderr,
