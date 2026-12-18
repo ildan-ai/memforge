@@ -51,10 +51,10 @@ pytestmark = pytest.mark.skipif(
 
 GIT = shutil.which("git") or "git"
 
-# The two violations every shared-fixture audit reports.
+# The one violation every shared-fixture audit reports. detail_c.md is a top-level
+# tier: detail file, which needs no pointer.
 EXPECTED_INTEGRITY = [
     "Rollup README incomplete: topic/README.md has no pointer to 1 file(s): inner_h.md",
-    "Orphan file (no pointer): detail_c.md",
 ]
 
 # The restricted memory (uid u-d, restricted_d.md) sits above the default ceiling.

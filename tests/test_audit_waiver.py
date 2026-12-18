@@ -39,26 +39,28 @@ def _write_waivers(memory: Path, body: str) -> None:
 
 
 def test_load_missing_is_empty(tmp_path: Path):
-    assert _load_waivers(tmp_path) == WaiverSet(frozenset(), None)
+    assert _load_waivers(tmp_path) == WaiverSet(frozenset())
 
 
 def test_load_malformed_is_empty(tmp_path: Path):
     _write_waivers(tmp_path, "this: is: not: valid:\n  - [\n")
-    assert _load_waivers(tmp_path) == WaiverSet(frozenset(), None)
+    assert _load_waivers(tmp_path) == WaiverSet(frozenset())
 
 
 def test_load_non_mapping_is_empty(tmp_path: Path):
     _write_waivers(tmp_path, "- just\n- a\n- list\n")
-    assert _load_waivers(tmp_path) == WaiverSet(frozenset(), None)
+    assert _load_waivers(tmp_path) == WaiverSet(frozenset())
 
 
-def test_load_parses_commits_and_cutoff(tmp_path: Path):
+def test_load_parses_commits_and_baseline(tmp_path: Path):
+    full = "ABCDEF0123456789abcdef0123456789ABCDEF01"
     _write_waivers(tmp_path,
                    "waived_commits:\n  - de61c940\n  - 958cdcdb\n"
-                   "superseded_transition_waived_before: 2026-01-01\n")
+                   f'waived_through: "{full}"\n')
     w = _load_waivers(tmp_path)
     assert w.commits == frozenset({"de61c940", "958cdcdb"})
-    assert w.superseded_before == "2026-01-01"
+    assert w.through == full.lower()
+    assert w.notes == ()
 
 
 def test_load_short_token_guarded(tmp_path: Path):
@@ -83,57 +85,58 @@ def test_load_string_waived_commits_not_iterated_per_char(tmp_path: Path):
     assert _load_waivers(tmp_path).commits == frozenset()
 
 
-def test_load_bad_date_cutoff_rejected(tmp_path: Path):
-    # MAJOR-2: a non-date cutoff (bool/int/garbage) must be rejected to None, not
-    # stringified into a value that over-waives via string comparison.
-    for bad in ("true", "1", "not-a-date", "2026-13-99"):
-        _write_waivers(tmp_path, f"superseded_transition_waived_before: {bad}\n")
-        assert _load_waivers(tmp_path).superseded_before is None, bad
+def test_load_baseline_must_be_a_quoted_full_commit_id(tmp_path: Path):
+    # A short id would match by prefix, an unquoted all-digit id is a number
+    # and loses its leading zeros, and anything else is no commit.
+    full = "0123456789abcdef0123456789abcdef01234567"
+    for bad in ('"de61c940"', "true", "1" * 40, f'"{full}0"', '""', "[1, 2]"):
+        _write_waivers(tmp_path, f"waived_through: {bad}\n")
+        loaded = _load_waivers(tmp_path)
+        assert loaded.through is None, bad
+        assert len(loaded.notes) == 1 and "waives nothing" in loaded.notes[0], bad
+    _write_waivers(tmp_path, f'waived_through: "{full}"\n')
+    assert _load_waivers(tmp_path).through == full
+    sha256 = full + "89abcdef0123456789abcdef"
+    _write_waivers(tmp_path, f'waived_through: "{sha256}"\n')
+    assert _load_waivers(tmp_path).through == sha256
 
 
-def test_load_valid_date_cutoff_quoted_and_unquoted(tmp_path: Path):
-    _write_waivers(tmp_path, "superseded_transition_waived_before: '2026-01-01'\n")
-    assert _load_waivers(tmp_path).superseded_before == "2026-01-01"
-    # unquoted ISO date -> safe_load yields a datetime.date; must canonicalize
-    _write_waivers(tmp_path, "superseded_transition_waived_before: 2026-01-01\n")
-    assert _load_waivers(tmp_path).superseded_before == "2026-01-01"
+def test_load_retired_date_cutoff_waives_nothing_and_says_so(tmp_path: Path):
+    # The cutoff trusted a commit date, which whoever pushes sets.
+    for value in ("true", "1", "not-a-date", "2026-01-01", "'2026-01-01'"):
+        _write_waivers(tmp_path, f"superseded_transition_waived_before: {value}\n")
+        loaded = _load_waivers(tmp_path)
+        assert loaded.commits == frozenset() and loaded.through is None, value
+        assert len(loaded.notes) == 1 and "no longer honored" in loaded.notes[0], value
+        assert "waived_through" in loaded.notes[0], value
 
 
-def test_bad_date_does_not_overspread(tmp_path: Path):
-    # End-to-end of MAJOR-2: a garbage cutoff must not waive a real superseded
-    # transition (because it coerced to None, not to an over-permissive string).
+def test_retired_date_cutoff_does_not_waive_a_real_transition(tmp_path: Path):
     memory, _sha = _seed_superseded_transition(tmp_path)
-    _write_waivers(memory, "superseded_transition_waived_before: true\n")
-    blockers, _, _ = run_concurrency_audit(memory, audit_window_days=3650)
+    _write_waivers(memory, "superseded_transition_waived_before: 2999-01-01\n")
+    blockers, _, warns = run_concurrency_audit(memory)
     assert any("transition" in m or "superseded_by write" in m for _, m in blockers)
+    assert any("superseded_transition_waived_before" in m for _, m in warns)
 
 
 # ---------- _is_waived ----------
 
 
 def test_is_waived_explicit_short_prefix():
-    w = WaiverSet(frozenset({"de61c940"}), None)
-    assert _is_waived("de61c9401122deadbeef", "2026-06-27T00:00:00-04:00",
-                      "status:superseded transition", w)
+    w = WaiverSet(frozenset({"de61c940"}))
+    assert _is_waived("de61c9401122deadbeef", w)
 
 
 def test_is_waived_non_match():
-    w = WaiverSet(frozenset({"de61c940"}), None)
-    assert not _is_waived("ffffffffdead", "2026-06-27T00:00:00-04:00",
-                          "status:superseded transition", w)
+    w = WaiverSet(frozenset({"de61c940"}))
+    assert not _is_waived("ffffffffdead", w)
 
 
-def test_is_waived_cutoff_only_superseded_before_date():
-    w = WaiverSet(frozenset(), "2026-01-01")
-    # superseded transition before cutoff -> waived
-    assert _is_waived("aaaa1111", "2025-12-01T00:00:00-04:00",
-                      "status:superseded transition", w)
-    # same commit but a non-superseded kind -> NOT waived by the cutoff
-    assert not _is_waived("aaaa1111", "2025-12-01T00:00:00-04:00",
-                          "decision_topic mutation", w)
-    # superseded transition AFTER cutoff -> NOT waived
-    assert not _is_waived("aaaa1111", "2026-03-01T00:00:00-04:00",
-                          "status:superseded transition", w)
+def test_is_waived_ignores_the_baseline():
+    # The baseline needs the history to say which commits are its ancestors,
+    # so the audit applies it itself; the set alone waives nothing by it.
+    w = WaiverSet(frozenset(), "a" * 40)
+    assert not _is_waived("a" * 40, w)
 
 
 # ---------- integration against a real git repo ----------
@@ -170,12 +173,12 @@ def test_waiver_suppresses_blocker_and_reports(tmp_path: Path):
     memory, sha = _seed_superseded_transition(tmp_path)
 
     # No waiver yet: the Tier 2 BLOCKER fires.
-    blockers, _, warns = run_concurrency_audit(memory, audit_window_days=3650)
+    blockers, _, warns = run_concurrency_audit(memory)
     assert any("transition" in m or "superseded_by write" in m for _, m in blockers)
 
     # Add a waiver for the evil commit (short SHA).
     _write_waivers(memory, f"waived_commits:\n  - {sha[:8]}\n")
-    blockers2, _, warns2 = run_concurrency_audit(memory, audit_window_days=3650)
+    blockers2, _, warns2 = run_concurrency_audit(memory)
 
     # BLOCKER gone, and a visible "waived" WARN now reports it.
     assert not any("transition" in m or "superseded_by write" in m for _, m in blockers2)
@@ -186,6 +189,6 @@ def test_waiver_suppresses_blocker_and_reports(tmp_path: Path):
 def test_waiver_fail_closed_unrelated_sha_does_not_suppress(tmp_path: Path):
     memory, _sha = _seed_superseded_transition(tmp_path)
     _write_waivers(memory, "waived_commits:\n  - 0000000deadbeef\n")
-    blockers, _, _ = run_concurrency_audit(memory, audit_window_days=3650)
+    blockers, _, _ = run_concurrency_audit(memory)
     # Unrelated waiver entry: the real BLOCKER still fires.
     assert any("transition" in m or "superseded_by write" in m for _, m in blockers)

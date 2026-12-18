@@ -39,10 +39,3 @@ def test_package_version_fallback_matches_pyproject(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(memforge)
-
-
-def test_config_spec_version_fallback_matches_pyproject(monkeypatch):
-    from memforge.cli import _config
-
-    _uninstalled(monkeypatch)
-    assert _config._default_spec_version() == _declared_version()

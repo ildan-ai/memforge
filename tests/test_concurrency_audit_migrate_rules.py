@@ -271,7 +271,7 @@ def test_alternation_window_restarts_after_ninety_days(lab, tmp_path) -> None:
     _commit(repo, "memforge: migrate 1.x", days_ago=25.0)
     _body_edit(mem, "decision_a.md")
     _commit(repo, "memforge: migrate 1.x", days_ago=1.0)
-    assert _blockers(tier2_findings(mem, audit_window_days=200), "migrate direction repeat") == []
+    assert _blockers(tier2_findings(mem), "migrate direction repeat") == []
 
 
 def test_same_direction_inside_the_ninety_day_cap_blocks(lab, tmp_path) -> None:
@@ -286,7 +286,7 @@ def test_same_direction_inside_the_ninety_day_cap_blocks(lab, tmp_path) -> None:
     _commit(repo, "memforge: migrate 1.x", days_ago=80.0)
     _body_edit(mem, "decision_a.md")
     _commit(repo, "memforge: migrate 1.x", days_ago=60.0)
-    repeat = _blockers(tier2_findings(mem, audit_window_days=200), "migrate direction repeat")
+    repeat = _blockers(tier2_findings(mem), "migrate direction repeat")
     assert len(repeat) == 1, repeat
 
 
@@ -301,7 +301,7 @@ def test_a_commit_dated_before_its_parent_does_not_make_a_false_repeat(lab, tmp_
     _commit(repo, "memforge: migrate 2.0", days_ago=10.0)
     _body_edit(mem, "decision_a.md")
     _commit(repo, "memforge: migrate 2.0", days_ago=100.0)
-    assert _blockers(tier2_findings(mem, audit_window_days=200), "migrate direction repeat") == []
+    assert _blockers(tier2_findings(mem), "migrate direction repeat") == []
 
 
 def test_the_thirty_day_gap_is_inclusive(lab, tmp_path) -> None:
@@ -315,7 +315,7 @@ def test_the_thirty_day_gap_is_inclusive(lab, tmp_path) -> None:
     _commit_at(repo, "memforge: migrate 2.0", "2021-03-01T12:00:00+00:00")
     _body_edit(mem, "decision_a.md")
     _commit_at(repo, "memforge: migrate 2.0", "2021-03-31T12:00:00+00:00")
-    repeat = _blockers(tier2_findings(mem, audit_window_days=20000), "migrate direction repeat")
+    repeat = _blockers(tier2_findings(mem), "migrate direction repeat")
     assert len(repeat) == 1, repeat
 
 
@@ -330,7 +330,7 @@ def test_one_second_past_thirty_days_restarts_the_window(lab, tmp_path) -> None:
     _commit_at(repo, "memforge: migrate 2.0", "2021-03-01T12:00:00+00:00")
     _body_edit(mem, "decision_a.md")
     _commit_at(repo, "memforge: migrate 2.0", "2021-03-31T12:00:01+00:00")
-    repeat = _blockers(tier2_findings(mem, audit_window_days=20000), "migrate direction repeat")
+    repeat = _blockers(tier2_findings(mem), "migrate direction repeat")
     assert repeat == []
 
 
@@ -349,7 +349,7 @@ def test_equal_dated_migrate_commits_keep_their_history_order(lab, tmp_path) -> 
     _commit_at(repo, "memforge: migrate 1.x", when)
     _body_edit(mem, "decision_a.md")
     _commit_at(repo, "memforge: migrate 1.x", when)
-    repeat = _blockers(tier2_findings(mem, audit_window_days=20000), "migrate direction repeat")
+    repeat = _blockers(tier2_findings(mem), "migrate direction repeat")
     assert len(repeat) == 1, repeat
     assert repeat[0].startswith(f"commit {_short(repo, 'HEAD')} (")
 

@@ -34,6 +34,7 @@ from typing import Iterator
 
 from memforge import frontmatter
 from memforge._programs import find_program_outside
+from memforge._worktree_state import WorktreeStateError, changed_paths
 from memforge.bundle import OKF_STATUS, read_memory
 from memforge.bundle_build import (
     BuildError,
@@ -944,16 +945,12 @@ def _config_status(git: str, top: Path, rel: str) -> str:
         config_pathspec = ".memforge/config.yaml"
     else:
         config_pathspec = f"{rel}/.memforge/config.yaml"
-    return _read_git(
-        git,
-        top,
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=all",
-        "--ignored",
-        "--",
-        config_pathspec,
-    ).strip()
+    # Not `git status`: the plan runs under --dry-run, and status would run the
+    # clean filter the repository's own config names.
+    try:
+        return ", ".join(sorted(changed_paths(git, top, config_pathspec, ignored=True)))
+    except WorktreeStateError as exc:
+        raise BuildError(str(exc)) from None
 
 
 @contextlib.contextmanager
@@ -1503,7 +1500,7 @@ def _commit_revert(tree: RevertTree, git: str) -> tuple[str | None, list[str]]:
         codes.append("commit_failed")
         return (None, codes)
     try:
-        _git(git, wt, "commit", "-m", REVERT_COMMIT_MESSAGE)
+        _git(git, wt, "commit", "-m", REVERT_COMMIT_MESSAGE, signing=True)
     except BuildError:
         codes.append("commit_failed")
         return (None, codes)
@@ -1872,6 +1869,7 @@ def _rehearse(
             "--",
             str(top),
             str(clone),
+            network=True,
         )
         if rel == ".":
             _git(git, clone, "checkout", "--quiet", "--force", "HEAD")

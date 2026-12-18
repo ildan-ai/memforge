@@ -49,21 +49,23 @@ Audit -> Folder : Tier 1 at HEAD: integrity invariants,\npointers, rollup README
 Audit -> Audit : export tier gate (SC-20)\n(audit.default_export_tier or ~--export-tier)
 Audit -> Audit : find git in absolute PATH entries (SC-06);\nrun it without the repository-local git variables (SC-05)
 alt not found, inside the store or its repository,\nor its top level does not hold the store
-  Audit --> Writer : WARN Tier 2 SKIPPED, no waivers;\ncommit-log invariants not evaluated
+  Audit --> Writer : WARN Tier 2 SKIPPED, no waivers;\ncommit-log invariants not evaluated\n(a .git git cannot use: BLOCKER)
 end
-Audit -> Repo : git log -z ~--since=30.days with parents (NUL-separated),\nfile names literal (SC-40), changed paths (a merge: against its first parent),\nfrontmatter before and after (SC-22)
+Audit -> Audit : pin the repository's git config\n(no program, no lazy fetch) (SC-56)
+Audit -> Repo : git log -z over every commit from HEAD, with parents (NUL-separated),\nfile names literal (SC-40), changed paths (a merge: against its first parent),\nfrontmatter before and after (SC-22)
 Audit -> Repo : git ls-tree HEAD ~-- .memforge/audit-waivers.yaml (SC-23)
 alt work-tree waiver file differs from HEAD
   Audit --> Writer : WARN, HEAD copy is honored
 end
 Audit -> Audit : resolve scope, authority changes,\nconfig and snooze paths (case variants, committed links,\nlink chains followed as the file system does;\nsnooze folder link and config link BLOCKERs),\nwaiver, alias, deletion rules (live member into archive/ counts)
-Audit -> Audit : on a merge, leave a finding to the merged branch\nonly when the merge keeps the branch's result and\nevery branch commit behind it is inside the window
-Audit -> Audit : waive listed commits, never one that\nchanges the waiver file; report "N waived"
+Audit -> Audit : on a merge, leave a finding to the merged branch\nonly when the merge keeps the branch's result and\nevery branch commit behind it was judged
+Audit -> Audit : waive listed commits and those up to\nwaived_through, never one that\nchanges the waiver file; report "N waived"
 Audit --> Writer : violations, health; ~--strict exits 1 on any violation
 
 note right of Repo
 **RISK**
-* Tier 2 sees 30 days only
+* history git cannot read: BLOCKER,
+  a WARN only in a shallow or partial clone
 * a waiver commit can waive
 * audit runs only when someone runs it
 * no usable git: Tier 2 skipped, a WARN only

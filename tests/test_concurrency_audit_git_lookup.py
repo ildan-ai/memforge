@@ -80,7 +80,7 @@ def _fake_git(folder: Path, *, toplevel: str, log: str = "") -> None:
 
 
 def _not_evaluated(findings) -> list[str]:
-    return [m for s, m in findings if s == "WARN" and "NOT evaluated" in m]
+    return [m for s, m in findings if s in ("WARN", "BLOCKER") and "NOT evaluated" in m]
 
 
 def test_a_git_elsewhere_in_the_enclosing_repository_is_refused(lab, monkeypatch):
@@ -113,7 +113,7 @@ def test_a_git_in_the_own_python_environment_inside_the_repository_is_used(lab, 
 
 
 @pytest.mark.parametrize("answer", ["", ".", "notes/memory", "elsewhere"])
-def test_a_top_level_that_does_not_hold_the_store_is_a_warn(lab, monkeypatch, answer):
+def test_a_top_level_that_does_not_hold_the_store_is_a_blocker_where_a_git_folder_exists(lab, monkeypatch, answer):
     tmp_path, repo, store = lab
     if answer == "elsewhere":
         (tmp_path / "elsewhere").mkdir()
@@ -126,11 +126,12 @@ def test_a_top_level_that_does_not_hold_the_store_is_a_warn(lab, monkeypatch, an
 
     warns = _not_evaluated(findings)
     assert len(warns) == 1, findings
-    assert "Tier 2 commit-log audit SKIPPED" in warns[0]
+    assert "Tier 2 commit-log audit FAILED" in warns[0]
+    assert [s for s, m in findings if "NOT evaluated" in m] == ["BLOCKER"]
     assert _load_waivers(store).commits == frozenset()
 
 
-def test_a_log_line_that_is_not_a_commit_record_is_a_warn(lab, monkeypatch):
+def test_a_log_line_that_is_not_a_commit_record_is_a_blocker(lab, monkeypatch):
     tmp_path, repo, store = lab
     _fake_git(tmp_path / "tools", toplevel=str(repo), log="not a commit record\n")
     monkeypatch.setenv("PATH", str(tmp_path / "tools"))
@@ -140,3 +141,4 @@ def test_a_log_line_that_is_not_a_commit_record_is_a_warn(lab, monkeypatch):
     warns = _not_evaluated(findings)
     assert len(warns) == 1, findings
     assert "not a commit record" in warns[0]
+    assert [s for s, m in findings if "NOT evaluated" in m] == ["BLOCKER"]

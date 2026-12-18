@@ -29,6 +29,12 @@ LIST_FILES = {
 # a list of any size for each commit judged against it.
 LIST_MAX_BYTES = 1024 * 1024
 
+# The largest commit object sync reads. A commit is read whole before any
+# signature is checked, so anyone who can push could otherwise make every
+# receiver read a commit of any size. Ordinary commits are a few hundred bytes
+# to a few KB; 1 MiB leaves a very long message room.
+COMMIT_MAX_BYTES = 1024 * 1024
+
 # The most of a commit's list file listing sync reads. Each `ls-tree` record
 # for a list file is under 200 bytes and a well-formed tree has at most one per
 # name, so only a tree that repeats a name can be longer, and any tree under

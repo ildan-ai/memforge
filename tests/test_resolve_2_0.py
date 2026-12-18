@@ -233,7 +233,7 @@ def test_the_resolve_commit_passes_tier_2(tmp_path: Path):
     assert _run(memory, "--winner-uid", "mem-a") == 0
 
     from memforge.cli._concurrency_audit import tier2_findings
-    findings = tier2_findings(memory, audit_window_days=3650)
+    findings = tier2_findings(memory)
     # The seed commit's own config finding is not what this test is about.
     resolve_findings = [f for f in findings if "memforge: resolve" in f[1]]
     assert resolve_findings == []
