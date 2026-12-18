@@ -18,7 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # find_program is imported from here by other modules.
-from memforge._programs import ProgramInFolder, find_program, find_program_outside, git_env  # noqa: F401
+from memforge._programs import (  # noqa: F401
+    FetchRefused, ProgramInFolder, _config_entries, find_program, find_program_outside, git_env,
+    repository_rewrites_url, user_upload_pack,
+)
 
 TIMEOUT_SECONDS = 120
 
@@ -151,8 +154,28 @@ class Store:
         self.git_path = git
         self.root = root
 
-    def git(self, *args: str) -> Result:
-        return run([self.git_path, *args], env=git_env(), cwd=str(self.root))
+    def git(self, *args: str, network: bool = False) -> Result:
+        return run([self.git_path, *args], env=git_env(network=network), cwd=str(self.root))
+
+    def fetch(self, remote: str, ref: str) -> Result:
+        """Fetch `ref` from `remote`. The settings that start a program come only
+        from the user's own config (see `memforge._programs._fetch_pins`), the
+        upload program is named here, and a fetch the repository's own `insteadOf`
+        rules would send elsewhere is refused."""
+        try:
+            entries = _config_entries(self.git_path, self.root, strict=True)
+            if repository_rewrites_url(entries, remote):
+                raise SyncError("remote_rewritten",
+                                f"the repository's own config rewrites the URL of {remote}; "
+                                "move the rule to your own git config")
+            env = git_env(network=True, fetch_entries=entries, remote=remote)
+        except FetchRefused as exc:
+            raise SyncError(exc.code, exc.detail) from None
+        return run(
+            [self.git_path, "fetch", "--no-recurse-submodules", "--no-write-fetch-head",
+             f"--upload-pack={user_upload_pack(entries, remote)}", remote, ref],
+            env=env, cwd=str(self.root),
+        )
 
     def must(self, *args: str) -> str:
         result = self.git(*args)

@@ -1503,7 +1503,7 @@ def _commit_revert(tree: RevertTree, git: str) -> tuple[str | None, list[str]]:
         codes.append("commit_failed")
         return (None, codes)
     try:
-        _git(git, wt, "commit", "-m", REVERT_COMMIT_MESSAGE)
+        _git(git, wt, "commit", "-m", REVERT_COMMIT_MESSAGE, signing=True)
     except BuildError:
         codes.append("commit_failed")
         return (None, codes)
@@ -1872,6 +1872,7 @@ def _rehearse(
             "--",
             str(top),
             str(clone),
+            network=True,
         )
         if rel == ".":
             _git(git, clone, "checkout", "--quiet", "--force", "HEAD")

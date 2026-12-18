@@ -19,9 +19,9 @@ try:  # pragma: no cover - trivial metadata lookup
     try:
         __version__ = _pkg_version("ildan-memforge")
     except PackageNotFoundError:
-        __version__ = "2.0.2"
+        __version__ = "2.0.3"
 except ImportError:  # pragma: no cover - importlib.metadata always present on 3.10+
-    __version__ = "2.0.2"
+    __version__ = "2.0.3"
 
 __all__ = [
     "parse",

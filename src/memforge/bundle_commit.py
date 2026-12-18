@@ -274,6 +274,7 @@ def commit_migration(built: BuiltTree) -> CommitOutcome:
         _git(
             git, built.worktree,
             "commit", "-m", "memforge: migrate 2.0",
+            signing=True,
         )
     except BuildError as e:
         msg = str(e.args[0]) if e.args else str(e)

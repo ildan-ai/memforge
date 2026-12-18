@@ -163,7 +163,7 @@ def _sync(root: Path, trust_head: str | None, adopt_local: bool, check: bool,
 
     # 2. Fetch the branch the local upstream setting names.
     remote, branch_ref = _upstream(store)
-    fetch = store.git("fetch", "--no-recurse-submodules", "--no-write-fetch-head", remote, branch_ref)
+    fetch = store.fetch(remote, branch_ref)
     if fetch.rc != 0:
         raise SyncError("fetch_failed", fetch.err.strip())
     fetched = store.must("rev-parse", "--verify", "@{upstream}^{commit}")

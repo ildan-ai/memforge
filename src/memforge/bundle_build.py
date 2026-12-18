@@ -116,8 +116,10 @@ class BuiltTree:
 # ---------------------------------------------------------------------------
 
 
-def _git(git: str, top: Path, *args: str) -> subprocess.CompletedProcess:
-    """Run a git command and return the completed process.
+def _git(git: str, top: Path, *args: str, network: bool = False, signing: bool = False) -> subprocess.CompletedProcess:
+    """Run a git command and return the completed process. `network` lets
+    git use a transport, for the one local clone that needs it; `signing` is
+    for the call that creates a commit.
 
     Raises ``BuildError`` on failure with the first 500 characters of stderr.
     """
@@ -125,7 +127,7 @@ def _git(git: str, top: Path, *args: str) -> subprocess.CompletedProcess:
         result = subprocess.run(
             [git, "--literal-pathspecs", "-C", str(top), *args],
             capture_output=True,
-            env=git_env(),
+            env=git_env(network=network, signing=signing, git=git if signing else None, repo=top),
         )
     except OSError as e:
         raise BuildError(
