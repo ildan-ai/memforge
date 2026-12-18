@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from memforge._terminal import visible
+from memforge.constants import FOLDER_FORMAT_MAJOR, FOLDER_FORMAT_VERSION
 from memforge.discovery import access_error
 
 try:
@@ -24,33 +25,14 @@ TIER_ORDER = ["public", "internal", "restricted", "privileged"]
 
 
 def _default_spec_version() -> str:
-    """Default value for the config ``spec_version`` field.
+    """Default value for the config ``spec_version`` field: the folder format.
 
-    Reports the installed PACKAGE version (importlib.metadata), with a literal
-    fallback for an uninstalled source tree. The package and the spec version
-    are released on independent SemVer tracks (package 0.7.0 ships the spec-0.6.1
-    surface this cycle), so this reports the package the operator is running.
-
-    Caveat (config-01): this is the PACKAGE version, not a value read from
-    ``spec/VERSION`` -- the spec directory is not shipped as wheel package-data,
-    so it cannot be read at runtime from an installed deploy. On a package-only
-    patch release (e.g. 0.6.2 with no spec change) this default would report the
-    package version, which may be one patch ahead of the unchanged spec. The
-    field name is retained for config-schema stability; the value tracks the
-    package, which is the only version reliably available at runtime. Sourced
-    from the package (not a hardcoded literal) so the default cannot drift
-    STALE behind the shipping package (closes config-03).
+    ``spec_version`` in a store's config is the number of the folder format,
+    which changes only when the folder layout does. It is neither the package
+    version nor the spec revision (package and spec 3.0.0 write format 2.0.0),
+    and a store that names a newer format major than this tool reads is refused.
     """
-    fallback = "2.0.2"
-    try:
-        from importlib.metadata import PackageNotFoundError, version as _pkg_version
-
-        try:
-            return _pkg_version("ildan-memforge")
-        except PackageNotFoundError:
-            return fallback
-    except Exception:  # pragma: no cover - importlib always present on 3.8+
-        return fallback
+    return FOLDER_FORMAT_VERSION
 
 
 def tier_rank(tier: Optional[str]) -> int:
@@ -265,13 +247,13 @@ def load_store_config(start: Optional[Path] = None) -> tuple[dict[str, Any], Opt
     if path is None:
         return cfg, None
     # Only a file that was found and parsed can name a version; the default
-    # config carries this tool's own, which is never newer.
-    seen, own = _major(cfg.get("spec_version")), _major(_default_spec_version())
-    if seen is not None and own is not None and seen > own:
+    # config carries this tool's own format, which is never newer.
+    seen = _major(cfg.get("spec_version"))
+    if seen is not None and seen > FOLDER_FORMAT_MAJOR:
         defaults = _merge_defaults({})
         return defaults, (
-            f"{path}: spec_version {cfg.get('spec_version')} is newer than this tool "
-            f"({_default_spec_version()}); its settings are not applied"
+            f"{path}: spec_version {cfg.get('spec_version')} needs a newer MemForge: "
+            f"this tool reads folder format {FOLDER_FORMAT_MAJOR}.x; its settings are not applied"
         )
     return cfg, None
 

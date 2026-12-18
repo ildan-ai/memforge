@@ -585,6 +585,53 @@ def test_a_hex_id_outside_the_waiver_list_is_scanned(tmp_path, monkeypatch, caps
 
 
 @pytest.mark.parametrize("deep", LAYERS)
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("size", [40, 64])
+def test_waiver_baseline_passes(tmp_path, monkeypatch, capsys, deep, quote, size):
+    store = _store(tmp_path)
+    _write(store / ".memforge" / "audit-waivers.yaml",
+           f"reason: baseline\nwaived_through: {quote}{_digest('bl')[:size]}{quote}\n"
+           f"waived_commits:\n  - {_digest('c1')[:40]}\n")
+    rc, out = _scan(tmp_path, monkeypatch, capsys, store, deep)
+    assert (rc, out.splitlines()[0]) == (0, "DLP: clean (0 findings)")
+
+
+@pytest.mark.parametrize("deep", LAYERS)
+def test_waiver_baseline_in_capitals_passes(tmp_path, monkeypatch, capsys, deep):
+    # The audit reads a baseline in either case, so the scan leaves out either.
+    store = _store(tmp_path)
+    _write(store / ".memforge" / "audit-waivers.yaml", f'waived_through: "{_digest("bu")[:40].upper()}"\n')
+    rc, out = _scan(tmp_path, monkeypatch, capsys, store, deep)
+    assert (rc, out.splitlines()[0]) == (0, "DLP: clean (0 findings)")
+
+
+@pytest.mark.parametrize("deep", LAYERS)
+@pytest.mark.parametrize("tail", ["  # " + _token("bc"), " # " + _digest("bh")], ids=["base64-comment", "hex-comment"])
+def test_secret_in_the_comment_of_the_waiver_baseline_is_found(tmp_path, monkeypatch, capsys, deep, tail):
+    store = _store(tmp_path)
+    _write(store / ".memforge" / "audit-waivers.yaml",
+           f'reason: baseline\nwaived_through: "{_digest("bt")[:40]}"{tail}\n')
+    rc, out = _scan(tmp_path, monkeypatch, capsys, store, deep)
+    assert rc == 1 and _found(out, "audit-waivers.yaml", 2)
+
+
+@pytest.mark.parametrize("deep", LAYERS)
+@pytest.mark.parametrize("text", [
+    "waived_through: {h}\n",
+    'waived_through: ["{h}"]\n',
+    'nested:\n  waived_through: "{h}"\n',
+    'waived_through: "{h}"\nwaived_through: "{h}"\n',
+    'waived_through: |\n  {h}\n',
+    'waived_through: "{h}{t}"\n',
+])
+def test_a_baseline_outside_its_place_is_scanned(tmp_path, monkeypatch, capsys, deep, text):
+    store = _store(tmp_path)
+    _write(store / ".memforge" / "audit-waivers.yaml", text.format(h=_digest("ob")[:40], t=_token("ot")))
+    rc, out = _scan(tmp_path, monkeypatch, capsys, store, deep)
+    assert rc == 1 and "audit-waivers.yaml" in out
+
+
+@pytest.mark.parametrize("deep", LAYERS)
 def test_a_waiver_file_that_does_not_parse_is_scanned_whole(tmp_path, monkeypatch, capsys, deep):
     store = _store(tmp_path)
     _write(store / ".memforge" / "audit-waivers.yaml", f"waived_commits:\n  - {_digest('np')[:40]}\n\t- [\n")

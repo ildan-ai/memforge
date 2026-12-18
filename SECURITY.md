@@ -45,10 +45,11 @@ GitHub Security Advisory CVE flow.
 
 | Version | Status |
 | --- | --- |
-| 1.0.x | Supported (current) |
-| < 1.0 | Not supported |
+| 3.0.x | Supported (current) |
+| 2.0.x | Security fixes for 90 days from the first 3.0.0 release |
+| < 2.0 | Not supported |
 
-Only the current minor line (1.0.x) receives security fixes. When the next
+Only the current minor line (3.0.x) receives security fixes. When the next
 minor line ships, security fixes for the prior line continue for 90 days from
 that line's first release; after that window, upgrade to the current minor to
 stay supported. Patch releases within the current line always carry the latest

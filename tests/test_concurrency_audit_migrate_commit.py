@@ -185,14 +185,14 @@ def test_unreadable_parent_config_is_not_an_absent_config(lab, tmp_path, monkeyp
         ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
         check=True, capture_output=True, text=True,
     ).stdout.strip()
-    real_run = _Repo.run
+    real_read = _Repo.read_path
 
-    def flaky_run(self, *args):
-        if args[:2] == ("cat-file", "blob") and args[2] == f"{parent}:mem/.memforge/config.yaml":
-            return subprocess.CompletedProcess(args, 1, b"", b"")
-        return real_run(self, *args)
+    def flaky_read(self, rev, path):
+        if (rev, path) == (parent, "mem/.memforge/config.yaml"):
+            return None
+        return real_read(self, rev, path)
 
-    monkeypatch.setattr(_Repo, "run", flaky_run)
+    monkeypatch.setattr(_Repo, "read_path", flaky_read)
     assert any("config edit" in message for message in _blockers(tier2_findings(mem)))
 
 

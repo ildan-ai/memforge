@@ -424,12 +424,12 @@ def _delete_snooze(root: Path, topic: str, dry_run: bool) -> Optional[Path]:
     return snooze
 
 
-def _git(git: str, root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+def _git(git: str, root: Path, *args: str, check: bool = True, signing: bool = False) -> subprocess.CompletedProcess:
     # Every path given here is a file name: a member named `*.md` read as a
     # pathspec would sweep other files into the scope-locked commit.
     return subprocess.run(
         [git, "--literal-pathspecs", "-C", str(root), *args],
-        env=git_env(),
+        env=git_env(signing_git=git if signing else None, signing_repo=root),
         capture_output=True,
         text=True,
         check=check,
@@ -496,7 +496,7 @@ def _commit_resolution(memory_root: Path, topic: str, paths: list[Path], dry_run
     # Commit with an explicit pathspec (--only semantics via trailing `-- <paths>`)
     # so an unrelated pre-staged change cannot ride along in the scope-locked
     # resolve commit (SPEC.md post-condition 6).
-    _git(git, repo_root, "commit", "-o", "-m", msg, "--", *relpaths)
+    _git(git, repo_root, "commit", "-o", "-m", msg, "--", *relpaths, signing=True)
     print(f"committed: {msg} (in {repo_root})")
 
 

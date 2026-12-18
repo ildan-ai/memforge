@@ -27,7 +27,7 @@ Upgrading from an older version? See [Migrating to 1.0](./migrating-to-1.0.md).
 
 ## How it works
 
-The store must be the top level of its git repository. Run `memforge sync` from there, or pass `--memory-root` with that top level. Anywhere else it exits 1 with `root_not_toplevel`.
+The store must be the top level of its git repository. Run `memforge sync` from there, or pass `--memory-root` with that top level. Anywhere else it exits 1 with `root_not_toplevel`. It must also be the main work tree: a linked work tree made with `git worktree add` shares the repository's config, and with it the verified head, so `sync` exits 1 with `linked_worktree`. Sync from a clone instead (a work tree of a bare repository has no main work tree).
 
 1. The store holds one signer list under `.memforge/`: `allowed_signers` (`ssh`), `allowed_gpg_fingerprints` (`gpg`) or `allowed_identities` (`keyless`).
 2. Every commit on the shared branch's first-parent chain must be signed by someone the list named in the commit before it. A commit cannot add its own signer. A merge is checked as one commit: its signer vouches for what it merged in, and the commits on the merged side are not checked one by one.
@@ -121,9 +121,9 @@ Each run prints one line per tool, `verifier <name>: path=... version=... sha256
 
 A script that treats exit 2 as "do not trust this remote" and exit 1 as "fix the setup and run again" matches these meanings, with two exceptions. `diverged` exits 1, and a rewritten remote can show up as `diverged` (see Troubleshooting). `bad_commit` exits 1 but names a commit in the range sync was checking, usually one it fetched, whose parent header memforge cannot read (for example a parent id in uppercase hex, which git accepts and stores). Treat a `bad_commit` from the remote as a refusal.
 
-**Exit 2 reasons:** `history_rewrite`, `shallow_range`, `mode_unreleased`, `ambiguous_list`, `list_missing`, `list_invalid`, `list_removed`, `unsigned`, `ssh_not_verified`, and for `gpg` and `keyless` `bad_signature`, `no_key`, `expired`, `revoked`, `signer_not_listed`, `verifier_failed`, `gitsign_missing`, `keyless_not_verified`.
+**Exit 2 reasons:** `history_rewrite`, `shallow_range`, `commit_too_large`, `mode_unreleased`, `ambiguous_list`, `list_missing`, `list_invalid`, `list_removed`, `unsigned`, `ssh_not_verified`, and for `gpg` and `keyless` `bad_signature`, `no_key`, `expired`, `revoked`, `signer_not_listed`, `verifier_failed`, `gitsign_missing`, `keyless_not_verified`.
 
-**Exit 1 reasons:** `no_pin`, `pin_refused`, `pin_invalid` (`--trust-head` needs the full commit id), `bad_arguments` (both pin flags), `diverged`, `ff_failed`, `state_write_failed`, `root_not_toplevel` (the memory root is not the repository top level), `fetch_failed`, `no_branch` (detached `HEAD`), `no_upstream`, `state_invalid`, `git_missing`, `not_a_repository`, `object_missing`, `bad_commit`, `isolation_failed`, `git_failed`, `tool_in_store` (a `git`, `ssh-keygen`, `gpg` or `gitsign` on `PATH` resolves to a file inside the store).
+**Exit 1 reasons:** `no_pin`, `pin_refused`, `pin_invalid` (`--trust-head` needs the full commit id), `bad_arguments` (both pin flags), `diverged`, `ff_failed`, `state_write_failed`, `root_not_toplevel` (the memory root is not the repository top level), `linked_worktree` (the memory root is a linked work tree), `fetch_failed`, `no_branch` (detached `HEAD`), `no_upstream`, `state_invalid`, `git_missing`, `not_a_repository`, `object_missing`, `bad_commit`, `isolation_failed`, `git_failed`, `tool_in_store` (a `git`, `ssh-keygen`, `gpg` or `gitsign` on `PATH` resolves to a file inside the store).
 
 The spec defines each one.
 
@@ -158,7 +158,14 @@ See [known limitations](../spec/known-limitations.md) and the "Commit trust" sec
 - **`pin_refused`**: sync already has a starting point. Drop the pin flag. To start again, make a fresh clone.
 - **`diverged`** (exit 1): your local branch and the remote each have commits the other lacks. Sync never merges. Most often you have local commits: merge or rebase with git, sign the result, then sync. If you have none, the remote may have been rewritten. Treat that as an incident and ask the remote's owner.
 - **`history_rewrite`** (exit 2): the commit you last verified is not in the history sync is asked to accept. Treat it as an incident. Local files are untouched. A force-pushed remote reports this only when your local branch is behind the new remote head; when your branch still sits on the old head it reports `diverged` instead.
+- **`linked_worktree`** (exit 1): the memory root is a linked work tree. Run `sync` in a clone, or in the main work tree when the repository has one. Switching one checkout to another branch can also give `history_rewrite` when that branch does not descend from your last verified commit.
+- **`commit_too_large`** (exit 2): a commit on the range is over 1 MiB (1,048,576 bytes). `sync` never read it. Git itself still downloaded it. Treat it like any refused commit: the remote's owner removes it.
 - **`shallow_range`**: your clone is shallow and does not hold the range. Deepen it with `git fetch --unshallow`.
+- **Two ids for one commit** (`diverged` after your own push, or `history_rewrite` after you rebase): A signature covers a commit's content, not its id. A remote can re-encode the signature of a listed signer's commit and so give the same content a second valid id. `sync` accepts either id. A receiver that holds the other id may see `diverged` or `history_rewrite`. No content has changed if the two commits are equal once their signature headers are removed. To recover:
+  1. `git fetch`, then compare: `git diff <your commit> <fetched commit>` prints nothing, and `git cat-file commit` of the two differs only in the `gpgsig` lines. If the content differs, stop: that is a changed commit, not a second id. Treat it as an incident.
+  2. Move your local work onto the fetched commit and sign it again: `git rebase -S --onto <fetched commit> <your commit>`. With no work after your commit, this just moves your branch to the fetched commit.
+  3. `memforge sync`.
+  4. If sync now says `history_rewrite`, your verified head is the old id and sync has no reset. Make a fresh clone and pin it at the fetched commit you compared: `memforge sync --trust-head <fetched commit>`.
 - **`ff_failed`**: local work-tree changes block the fast-forward. Commit or discard them and run sync again.
 - **`ssh_not_verified`**: a bad signature, a key not on the list, or no `ssh-keygen` all look the same. Read git's message that sync prints unchanged.
 - **`list_invalid`**: the list in the commit before the one being judged does not parse, has no entries, is over 1 MiB, holds a control character other than tab, has a non-ASCII character or a double quote outside `namespaces="..."` in an `ssh` entry, or a line uses `valid-after`, `valid-before` or `cert-authority`. The spec's "List grammar" gives the full rules.

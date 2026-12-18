@@ -262,7 +262,7 @@ def test_1x_folder_with_a_memory_named_index_is_still_audited(tmp_path: Path) ->
         "name: Index note\n"
         "description: A memory that happens to be named index.\n"
         "type: reference\n"
-        "tier: detail\n"
+        "tier: index\n"
         "status: active\n"
         "sensitivity: internal\n"
         "uid: u-idx\n"
@@ -312,11 +312,11 @@ def test_1x_audit_golden(tmp_path: Path) -> None:
         "reference": 3,
         "other": 0,
     }
-    assert blob["orphan_files"] == ["detail_c.md"]
+    # detail_c.md is a top-level tier: detail file: it has no pointer, and that is allowed.
+    assert blob["orphan_files"] == []
     assert blob["orphan_pointers"] == []
     assert [v for v in blob["violations"]] == [
         "Rollup README incomplete: topic/README.md has no pointer to 1 file(s): inner_h.md",
-        "Orphan file (no pointer): detail_c.md",
     ]
 
     def topic_note(fname: str) -> str:

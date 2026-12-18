@@ -17,8 +17,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
-from memforge._terminal import terminal_safe, visible
+from memforge._terminal import terminal_safe, visible, without_surrogates
 from memforge.discovery import (
     SymlinkWriteRefused,
     access_error,
@@ -63,11 +64,46 @@ def _default_paths() -> list[Path]:
     return [p for p in default_memory_paths() if os.path.exists(p) or access_error(p)]
 
 
-_POINTER_RE = re.compile(r"\[[^\]]+\]\(([^)]+\.md)\)")
+# A pointer reads in either form. The current form escapes `\`, `[`, `]`, `<` and
+# the backtick in the title with a backslash and percent-encodes the path; the
+# form written before that has neither. The current title alternatives do not
+# overlap and neither takes an unescaped `[`, and an escaped `[` does not start a
+# pointer, so a long run of backslashes or of opening brackets, escaped or not,
+# cannot make the scan slow. A line the current pattern does
+# not match is read with the older one, which takes a title and a path as the
+# older form was read (a title may hold a `[` or end in a backslash). Every
+# repeat is bounded, so a long run of brackets or parentheses cannot make that
+# scan slow either.
+_POINTER_RE = re.compile(r"(?<!\\)\[(?:[^\[\]\\]|\\.)+\]\(([^)]{1,4096}\.md)\)")
+_LEGACY_POINTER_RE = re.compile(r"\[[^\]]{1,4096}\]\(([^)]{1,4096}\.md)\)")
 _BULLET_POINTER_RE = re.compile(r"^- \[")
 # A pointer emitted with NO hook text: `- [title](path.md)` and nothing after it.
 # index_gen produces this shape when the title+path prefix exhausts the byte cap.
-_BARE_POINTER_RE = re.compile(r"^- \[([^\]]+)\]\(([^)]+\.md)\)\s*$")
+_BARE_POINTER_RE = re.compile(r"^- \[((?:[^\]\\]|\\.)+|[^\]]+)\]\(([^)]+\.md)\)\s*$")
+
+
+def _pointer_paths(index_text: str) -> list[str]:
+    """The link path of every pointer in MEMORY.md, as written, in either form."""
+    found: list[str] = []
+    for line in index_text.splitlines():
+        matches = [m.group(1) for m in _POINTER_RE.finditer(line)]
+        found.extend(matches or [m.group(1) for m in _LEGACY_POINTER_RE.finditer(line)])
+    return found
+
+
+def _pointer_targets(written: list[str], known: set[str]) -> list[str]:
+    """The store path each written link path names, in order, read as a whole.
+
+    The current generator percent-encodes a path, so a regenerated index reads
+    decoded: when every decoded path is a file and no two are the same, that is
+    the reading. A MEMORY.md written before that holds raw paths, and a raw path
+    may hold a `%` of its own, so otherwise each path is read as written when
+    that is a file and decoded when it is not.
+    """
+    decoded = [unquote(path) for path in written]
+    if all(path in known for path in decoded) and len(set(decoded)) == len(decoded):
+        return decoded
+    return [path if path in known else unquote(path) for path in written]
 
 
 def _disk_md_files(folder: Path, *, skip_generated: bool = False) -> list[str]:
@@ -673,6 +709,9 @@ def audit_target(
     index_ceiling = default_sensitivity_ceiling(target, "index") if two_oh else None
     left_by_ceiling = 0
     left_by_conflict = 0
+    # A top-level tier: detail file has no MEMORY.md pointer. A 2.0 index.md lists it unless the
+    # ceiling leaves it out, and a 1.x folder has no index.md, so it is listed nowhere.
+    detail_above_ceiling = 0
     left_out_files: set[str] = set()
     # In a 1.x folder only a file that carries an x-memforge- key is checked against the 2.0
     # invariants; every parsed file is kept so competing claims can be worked out.
@@ -728,8 +767,8 @@ def audit_target(
             m = _BARE_POINTER_RE.match(line)
             if not m:
                 continue
-            title, rel = m.group(1), m.group(2)
-            prefix_bytes = len(f"- [{title}]({rel}): ".encode("utf-8"))
+            title = m.group(1)
+            prefix_bytes = len(f"{line.rstrip()}: ".encode("utf-8"))
             if prefix_bytes <= POINTER_LINE_BYTE_CAP - 3:
                 # Room existed for a hook, so the omission means an empty
                 # description: a different defect, already covered by the
@@ -743,7 +782,9 @@ def audit_target(
             )
 
     # ---- pointer / disk-file set comparison ----
-    pointers = _POINTER_RE.findall(index_text)
+    disk_set = set(_disk_md_files(target, skip_generated=two_oh))
+    all_md_set = _all_md_files_recursive(target)
+    pointers = _pointer_targets(_pointer_paths(index_text), disk_set | all_md_set)
     seen: dict[str, int] = {}
     for p in pointers:
         seen[p] = seen.get(p, 0) + 1
@@ -751,8 +792,6 @@ def audit_target(
         if n > 1:
             violations.append(f"Duplicate pointer in MEMORY.md: {p}")
     pointer_set = set(pointers)
-    disk_set = set(_disk_md_files(target, skip_generated=two_oh))
-    all_md_set = _all_md_files_recursive(target)
     all_md_basenames = {Path(p).name for p in all_md_set}
 
     # A subfolder with files but no README.md rollup parent contributes NOTHING
@@ -871,6 +910,12 @@ def audit_target(
             )
             continue
         fm = view.fm
+        # A top-level tier: detail file has no MEMORY.md pointer (spec "Tier semantics"), so it is not an orphan.
+        if fname in disk_set and "/" not in fname and fm.get("tier") == "detail":
+            left_out_files.add(fname)
+            # A 1.x folder has no ceiling, but the 2.0 form it migrates to applies the default.
+            if not _ceiling_ok(fm.get("sensitivity"), index_ceiling if two_oh else "internal"):
+                detail_above_ceiling += 1
         if two_oh and in_index and not _ceiling_ok(fm.get("sensitivity"), index_ceiling):
             left_by_ceiling += 1
             left_out_files.add(fname)
@@ -1064,12 +1109,22 @@ def audit_target(
                 f"{left_by_ceiling} above the index ceiling '{index_ceiling}', "
                 f"{left_by_conflict} with an access_label_conflict"
             )
+        if detail_above_ceiling:
+            health.append(
+                f"index.md leaves out {detail_above_ceiling} top-level tier: detail file(s) "
+                f"above the index ceiling '{index_ceiling}'"
+            )
         for section, code in (("index", "index_ceiling_raised"), ("recall", "recall_ceiling_raised")):
             ceiling = index_ceiling if section == "index" else default_sensitivity_ceiling(target, "recall")
             if ceiling is not None and tier_rank(ceiling) > tier_rank("internal"):
                 health.append(
                     f"{code}: {section}.sensitivity_max is '{ceiling}', above the default 'internal'"
                 )
+    elif detail_above_ceiling:
+        health.append(
+            f"{detail_above_ceiling} top-level tier: detail file(s) above the default index ceiling "
+            "'internal' are listed in no index: a 1.x folder has no index.md"
+        )
 
     # ---- v0.6.1 always-set budget (advisory WARN, never BLOCKER) ----
     # The always-set is injected on every recall query, so it is the recurring
@@ -1098,11 +1153,11 @@ def audit_target(
         from memforge.cli._concurrency_audit import run_concurrency_audit
         blockers_v04, majors_v04, warns_v04 = run_concurrency_audit(target)
         for _, msg in blockers_v04:
-            violations.append(f"[v0.4] {msg}")
+            violations.append(f"[v0.4] {without_surrogates(msg)}")
         for _, msg in majors_v04:
-            health.append(f"[v0.4 MAJOR] {msg}")
+            health.append(f"[v0.4 MAJOR] {without_surrogates(msg)}")
         for _, msg in warns_v04:
-            health.append(f"[v0.4 WARN] {msg}")
+            health.append(f"[v0.4 WARN] {without_surrogates(msg)}")
     # Never let the v0.4 audit kill the existing audit.
     except Exception as e:  # noqa: BLE001
         # A violation, not a health note: this pass holds the competing-claim

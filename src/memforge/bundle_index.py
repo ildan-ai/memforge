@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.parse
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Iterable, Mapping
@@ -33,6 +32,7 @@ except ImportError as e:  # pragma: no cover
         "Install with: pip install PyYAML"
     ) from e
 
+from memforge._index_text import encode_segment, escape_text, inert_text
 from memforge.bundle import read_memory
 from memforge.cli._config import TIER_ORDER, tier_rank
 from memforge.frontmatter import load_bounded
@@ -128,14 +128,10 @@ def _should_ignore(relpath: str) -> bool:
 def _escape_label(label: str) -> str:
     """Escape a display label for safe use in Markdown link text and headings.
 
-    Same escaping as ``_title_for``: backslash first, then ``[`` and ``]``;
-    runs of ``\\r``/``\\n`` become one space; strip.
+    Same escaping as ``_title_for`` (the one ``escape_text`` shares with
+    ``MEMORY.md``); runs of ``\\r``/``\\n`` become one space; strip.
     """
-    cleaned = re.sub(r"[\r\n]+", " ", label).strip()
-    result = cleaned.replace("\\", "\\\\")
-    result = result.replace("[", "\\[")
-    result = result.replace("]", "\\]")
-    return result
+    return escape_text(re.sub(r"[\r\n]+", " ", label).strip())
 
 
 def _folder_of(relpath: str) -> str:
@@ -178,7 +174,7 @@ def _title_for(fm: Mapping[str, Any], relpath: str) -> str:
 
     Replace each run of ``\\r`` and ``\\n`` characters with one space, then
     strip. If the result is empty after collapsing, fall back to the stem.
-    Escape ``\\`` first, then ``[`` and ``]``, with a backslash.
+    Escape ``\\``, ``[``, ``]``, ``<`` and the backtick with a backslash.
     """
     raw: Any = None
     for key in ("title", "x-memforge-name", "name"):
@@ -194,11 +190,7 @@ def _title_for(fm: Mapping[str, Any], relpath: str) -> str:
     if not cleaned:
         cleaned = _stem(relpath)
 
-    # Escape special characters for Markdown link text.
-    result = cleaned.replace("\\", "\\\\")
-    result = result.replace("[", "\\[")
-    result = result.replace("]", "\\]")
-    return result
+    return escape_text(cleaned)
 
 
 def _link_to(relpath: str, from_folder: str) -> str:
@@ -229,7 +221,7 @@ def _link_to(relpath: str, from_folder: str) -> str:
 
 
 def _quote_segment(segment: str) -> str:
-    return urllib.parse.quote(segment, safe="")
+    return encode_segment(segment)
 
 
 def _link_to_subfolder(name: str, from_folder: str) -> str:
@@ -634,12 +626,13 @@ def build_indexes(
                 existing_block_info.raw_text if existing_block_info else None
             )
             if existing_fm is not None and "title" in existing_fm:
-                heading = str(existing_fm["title"])
+                heading = inert_text(re.sub(r"[\r\n]+", " ", str(existing_fm["title"])).strip())
             else:
-                heading = root_title
+                heading = inert_text(root_title)
         else:
             raw_name = folder.rstrip("/").rsplit("/", 1)[-1]
-            heading = _escape_label(raw_name)
+            # A heading is bare text, so a folder name that reads as a URL must not link.
+            heading = inert_text(re.sub(r"[\r\n]+", " ", raw_name).strip())
 
         # Body.
         body_lines: list[str] = [f"# {heading}"]
