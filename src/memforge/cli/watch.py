@@ -136,6 +136,9 @@ class CommitDebouncer:
         if git is None:
             sys.stderr.write(f"[memory-watch] not committing in {visible(self.repo)}: git not found on PATH\n")
             return
+        # Built after the program is checked: reading the user's signing setup runs git.
+        commit_env = git_env(signing=True, git=git, repo=self.repo)
+        commit_env.pop("GIT_LITERAL_PATHSPECS", None)
         try:
             unstaged = subprocess.call([git, "-C", repo, "diff", "--quiet"], env=env)
             staged = subprocess.call([git, "-C", repo, "diff", "--cached", "--quiet"], env=env)
@@ -179,7 +182,7 @@ class CommitDebouncer:
         # cannot act as a pathspec pattern.
         rc = subprocess.run(
             [git, "-C", repo, "commit", "-q", "-m", msg, "--", *map(_literal, names)],
-            env=env,
+            env=commit_env,
         ).returncode
         if rc == 0 and not self.quiet:
             print(f"[memory-watch] committed in {visible(self.repo)} at {now_utc()}", flush=True)

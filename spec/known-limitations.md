@@ -62,6 +62,10 @@ Labels are metadata that MemForge's own operations honor (recall, index generati
 - **`memforge migrate --dry-run` reads the last commit.** The plan and the build work from the committed tree, so an uncommitted edit can still stop the real run. The dry run prints one line when the folder has uncommitted changes. It runs no program named in the store's git config and does not refresh git's index.
 - **`memforge-detect` does not judge a store whose config it cannot use.** When the config found for a store, in it or in a folder above, cannot be read or parsed or names a newer spec major than this tool, the run leaves the integrity and convention-drift categories unchecked for it, keeps their open items open, says so on standard error and exits 1.
 
+## Programs git starts (2.0.3)
+
+- **Commands that write still run hooks and content filters.** MemForge keeps a store's own git config from starting a program while it reads the store: a signature program, a file system monitor, a partial clone's remote program, a content filter or a diff driver. No read command asks git to apply a filter or a text conversion to work-tree content. A command that writes works as git does: `memory-promote`, `memforge-resolve`, `memory-watch`, `memforge migrate` (the automatic migration included), `memforge migrate --revert` and the fast-forward of `memforge sync` stage, commit or check out files, so the repository's hooks and the content filters its config names run. The program that signs a commit does not come from the repository: it is read from the user's own config (the system and global files, with their includes, and the `GIT_CONFIG_*` variables and `git -c` settings the environment passes), or git's default program is used. Run these commands only in a store you trust.
+
 ## Removed in 1.0.0
 
 Per-memory signatures, the operator registry, agent attestations, sender sequences, key rotation, revocation and recovery, the messaging adapter contract, and the 13 commands that implemented them are removed. See `docs/migrating-to-1.0.md`. Legacy `identity` and `signature` frontmatter is preserved and ignored.

@@ -39,7 +39,7 @@ Full quickstart at [`docs/quickstart.md`](./docs/quickstart.md). Shared-store se
 
 If you use MemForge in research or publications, please cite:
 
-> Hiltz, Mike. *MemForge: Portable, agent-neutral persistent memory format for AI coding agents (v2.0.2)*. Zenodo, 2026. DOI: [10.5281/zenodo.20113963](https://doi.org/10.5281/zenodo.20113963)
+> Hiltz, Mike. *MemForge: Portable, agent-neutral persistent memory format for AI coding agents (v2.0.3)*. Zenodo, 2026. DOI: [10.5281/zenodo.20113963](https://doi.org/10.5281/zenodo.20113963)
 
 The DOI above is the version-agnostic concept DOI; it always resolves to the latest archived release.
 
@@ -286,6 +286,7 @@ Format invariants are in [`spec/SPEC.md`](./spec/SPEC.md). Topic taxonomy is in 
 | v2.0.0 | 2026-12-09 | Every store is an OKF v0.3 bundle (spec 1.0.0 -> 2.0.0, a major revision). MemForge's keys move under the `x-memforge-` prefix with OKF fields computed from them, deprecated memories stay in place (`archive/` becomes `.archive/`), and recall and index generation default to an `internal` sensitivity ceiling. New `memforge migrate` (one verified commit, `--dry-run`, `--revert`, automatic after a write for single-machine stores), `memforge export --okf`, `memforge okf-check` and `memforge okf-project`. `memory-index-gen` writes an `index.md` per folder on a 2.0 store. The 1.x audit accepts a `replaces` target under `archive/` and no longer crashes on a non-string `replaces` entry. See `docs/migrating-to-2.0.md`. |
 | v2.0.1 | 2026-12-11 | Patch: a Claude Code hook, `adapters/claude-code/hooks/restore-memory-header.py`, keeps the MemForge header on memories written through Claude Code, whose `Write` and `Edit` tools move most header keys under `metadata:` in its `autoMemoryDirectory`. Spec stays 2.0.0; its text now states that version and the full list of keys that stay bare. |
 | v2.0.2 | 2026-12-16 | Patch: `memforge migrate --dry-run` and `memforge migrate` name every unresolved link; a memory whose `access` value cannot be read as labels (`access: no` and `access: false` included) is restricted in recall, index generation, lint and dedup; `memforge-detect` reads lint and cluster output correctly and exits 1 when a check could not run; `memory-dlp-scan --memory-folders` scans every file, archives included, apart from the public values MemForge writes itself (fingerprints, commit ids, public keys), so a `--strict` gate that was green can fail; `memory-audit` and `memory-dlp-scan` read each store's own config. Spec stays 2.0.0. |
+| v2.0.3 | 2026-12-17 | Security patch: a store folder's own git config can no longer start a program when MemForge reads the store. Only this fix; spec stays 2.0.0. See the changelog. |
 
 The v0.5.x rows above describe the in-repo signing model that 1.0 removed. For what the package implements today for team use, and what it does not, see [`docs/team-bootstrap.md`](./docs/team-bootstrap.md) "Implementation status".
 

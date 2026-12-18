@@ -1,6 +1,6 @@
 # MemForge Architecture Overview
 
-Version: 2.0.2. Describes the package as built. The `gpg` and `keyless` commit-trust modes are specified and refused by the package until their proofs pass.
+Version: 2.0.3. Describes the package as built. The `gpg` and `keyless` commit-trust modes are specified and refused by the package until their proofs pass.
 
 ## 1. High-level architecture
 

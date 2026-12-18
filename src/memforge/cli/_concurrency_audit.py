@@ -574,14 +574,53 @@ def _committed_text(git: str, repo_top: Path, path: str) -> Optional[str]:
 
 def _worktree_differs(git: str, repo_top: Path, path: str) -> bool:
     """True when the work-tree or index state of `path` is not what HEAD holds:
-    untracked, ignored, staged, edited or removed, or git cannot tell. `path`
-    is a file name: a store folder named `mem*` must not match another one."""
+    untracked, staged, edited or removed, or git cannot tell. A file that differs
+    only in CRLF line ends is unchanged, as a checkout with `core.autocrlf` leaves it. `path` is a file
+    name: a store folder named `mem*` must not match another one.
+
+    The three states are compared as object ids: HEAD's entry (`ls-tree`), the
+    index entry (`ls-files -s`) and the bytes on disk (`hash-object
+    --no-filters`). `git status` would run the content filters and the diff
+    drivers the repository's own config names, and that config is untrusted."""
+    def run(*args: str) -> Optional[bytes]:
+        proc = subprocess.run(
+            [git, "--literal-pathspecs", "-C", str(repo_top), *args],
+            capture_output=True, check=False, env=git_env(),
+        )
+        return proc.stdout if proc.returncode == 0 else None
+
+    head = run("ls-tree", "-z", "HEAD", "--", path)
+    staged = run("ls-files", "-s", "-z", "--", path)
+    if head is None or staged is None:
+        return True
+    head_meta = head.split(b"\0")[0].partition(b"\t")[0].split()
+    index_entries = [e for e in staged.split(b"\0") if e]
+    on_disk = os.path.join(str(repo_top), path) if not os.path.isabs(path) else path
+    if not head_meta and not index_entries and not os.path.lexists(on_disk):
+        return False  # not in HEAD, not staged, not on disk: nothing differs
+    if len(head_meta) != 3 or head_meta[0] not in (b"100644", b"100755") or len(index_entries) != 1:
+        return True
+    index_meta = index_entries[0].partition(b"\t")[0].split()
+    if len(index_meta) != 3 or index_meta[2] != b"0" or index_meta[:2] != [head_meta[0], head_meta[2]]:
+        return True
+    if os.path.islink(on_disk) or not os.path.isfile(on_disk):
+        return True
+    hashed = run("hash-object", "--no-filters", "--", on_disk)
+    if hashed is not None and hashed.strip() == head_meta[2]:
+        return False
+    # A checkout with `core.autocrlf` writes CRLF, which a clean filter would turn
+    # back into the committed LF: a file that differs only so is unchanged.
+    try:
+        data = Path(on_disk).read_bytes()
+    except OSError:
+        return True
+    if b"\r\n" not in data:
+        return True
     proc = subprocess.run(
-        [git, "--literal-pathspecs", "-C", str(repo_top), "status", "--porcelain=v1", "-z",
-         "--untracked-files=all", "--ignored", "--", path],
-        capture_output=True, check=False, env=git_env(),
+        [git, "--literal-pathspecs", "-C", str(repo_top), "hash-object", "--no-filters", "-t", "blob", "--stdin"],
+        input=data.replace(b"\r\n", b"\n"), capture_output=True, check=False, env=git_env(),
     )
-    return proc.returncode != 0 or bool(proc.stdout.strip(b"\0"))
+    return proc.returncode != 0 or proc.stdout.strip() != head_meta[2]
 
 
 def _parse_waivers(text: Optional[str]) -> WaiverSet:
