@@ -43,6 +43,9 @@ def git_lab(tmp_path: Path, monkeypatch) -> Path:
     run_git(repo, "config", "user.email", "test@example.com")
     run_git(repo, "config", "user.name", "Test")
     run_git(repo, "config", "commit.gpgsign", "false")
+    # Background packing would move loose objects a test removes by name.
+    run_git(repo, "config", "gc.auto", "0")
+    run_git(repo, "config", "maintenance.auto", "false")
     return repo
 
 

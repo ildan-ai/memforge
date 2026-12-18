@@ -22,6 +22,7 @@ from memforge.bundle import (
     project_okf,
     read_memory,
 )
+from memforge.constants import FOLDER_FORMAT_MAJOR
 from memforge.frontmatter import MAX_FRONTMATTER_BYTES, load_bounded
 
 try:
@@ -103,11 +104,12 @@ def _parse_spec_version(loaded: Any) -> int | None:
             "fix .memforge/config.yaml"
         )
 
-    if major > 2:
+    if major > FOLDER_FORMAT_MAJOR:
         raise FolderFormatError(
-            f"spec_version {major} needs a newer MemForge; upgrade the package"
+            f"spec_version {major} needs a newer MemForge: this tool reads folder format "
+            f"{FOLDER_FORMAT_MAJOR}.x; upgrade the package"
         )
-    if major >= 2:
+    if major >= FOLDER_FORMAT_MAJOR:
         return major
     return None
 

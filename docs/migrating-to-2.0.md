@@ -41,7 +41,7 @@ The migration runs on its own after `memory-index-gen`, `memforge-resolve` or `m
 - the store is a git repository with at least one commit;
 - the store has no git remote and no signer list, so it's used on one machine only;
 - `migrate.auto` isn't set to `false`;
-- your store passes audit and the DLP check, has no file named `index.md` or `log.md` (OKF reserves both), and has no two files whose names differ only by letter case;
+- your store passes audit, which judges every commit in its history (an old finding stops the migration until you accept it: see [Upgrading: audit judges every commit](./audit-every-commit.md)), and the DLP check, has no file named `index.md` or `log.md` (OKF reserves both), and has no two files whose names differ only by letter case;
 - every link in a live file resolves inside the store (`memforge migrate --dry-run` lists the ones that do not).
 
 Otherwise the store stays on the 1.0 format and keeps working. `memory-index-gen` and `memforge-resolve` print the reason on the error stream, one line naming a short code. `memory-watch` does not print the reason, so for a store it writes to that stays on 1.0, run this to see the whole plan:
@@ -85,6 +85,6 @@ Use 2.0 or the 1.0.x release to audit a store after a revert. Plain 1.0.0 doesn'
 
 ## Plain 1.0.0 on a 2.0 store
 
-It reads your labels correctly, thanks to the bare `sensitivity` and `access`. It doesn't understand the rest of the 2.0 format, and its audit isn't supported on a 2.0 store. Upgrade to 2.0, or to the 1.0.x recognition release, which is defined in the spec. It recognizes 2.0 stores and refuses to write to them.
+It reads your labels correctly, thanks to the bare `sensitivity` and `access`. It doesn't understand the rest of the 2.0 format, and its audit isn't supported on a 2.0 store. Upgrade to the current release, or to the 1.0.x recognition release, which is defined in the spec. It recognizes 2.0 stores and refuses to write to them.
 
 Read the "OKF bundle profile", "Migration operation" and "Export operation" sections of [the spec](../spec/SPEC.md) for the exact rules. The commands above are the reference CLI's; the spec defines the operations they run.

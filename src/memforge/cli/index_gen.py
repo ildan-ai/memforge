@@ -71,6 +71,7 @@ from memforge.recall import FRONTMATTER_READ_BYTES  # noqa: E402
 from memforge.cli._concurrency_audit import _is_valid_slug  # noqa: E402
 
 from memforge.bundle_index import IndexEntry, IndexFrontmatterError, build_indexes  # noqa: E402
+from memforge._index_text import encode_path, escape_text, inert_text, whole_markup  # noqa: E402
 from memforge.bundle_write import holding  # noqa: E402
 from memforge.cli._after_write import after_write  # noqa: E402
 from memforge.discovery import _folder_names, _open_folder, _open_for_write, walk_md_files  # noqa: E402
@@ -564,6 +565,8 @@ def index_line_fields(
     Any store writer sets these, and each lands on one pointer line or topic
     heading, so each is made one line: line breaks and other control
     characters become a space, and a value that is not text is shown as text.
+    The file path is the exception: it is returned as it is, and encoded where
+    the pointer is written, so a control character in a name stays in it.
     A value the generator still cannot place (see
     :func:`_refuse_generator_text`) raises ValueError naming the field.
     """
@@ -577,8 +580,18 @@ def index_line_fields(
         _index_line("name", stem if name is None else name),
         _index_line("description", "" if description is None else description),
         None if topic is None else _index_line("topic", topic),
-        _index_line("file name", rel_path),
+        _file_name(rel_path),
     )
+
+
+def _file_name(rel_path: str) -> str:
+    """The real path, checked as a one-line value is but not flattened.
+
+    The path is percent-encoded where it is written, so a control character or a
+    line separator in a file name stays in it and the pointer names that file.
+    """
+    _index_line("file name", rel_path)
+    return rel_path
 
 
 def _index_line(label: str, value: Any) -> str:
@@ -1076,7 +1089,7 @@ def render(
         key=lambda f: ((f.topic or "zz_untopic"), f.name.lower()),
     )
     lines: list[str] = []
-    lines.append(f"# {cfg['title']}\n")
+    lines.append(f"# {inert_text(cfg['title'])}\n")
     lines.append("")
     if cfg["preamble"].strip():
         lines.append(fenced_literal(cfg["preamble"].rstrip().lstrip("\n")))
@@ -1097,7 +1110,7 @@ def render(
             if t != current_topic:
                 if topic_header_emitted:
                     lines.append("")
-                lines.append(f"## topic:{t}" if mf.topic else "## (no topic)")
+                lines.append(f"## topic:{inert_text(t)}" if mf.topic else "## (no topic)")
                 lines.append("")
                 current_topic = t
                 topic_header_emitted = True
@@ -1128,30 +1141,36 @@ def _truncate_hook(desc: str, budget: int) -> str:
     cap = max(budget - 3, 0)  # leave room for the 3-byte ellipsis marker
     while cap > 0:
         try:
-            return encoded[:cap].decode("utf-8") + "..."
+            # An escape is a backslash and the character it protects, and a
+            # code span has its two backticks; a cut inside either would let
+            # the dots change what the rest of the line means.
+            return whole_markup(encoded[:cap].decode("utf-8")) + "..."
         except UnicodeDecodeError:
             cap -= 1
     return "..."
 
 
 def _bullet(mf: MemoryFile) -> str:
-    desc = mf.description.strip()
+    # Name, hook and path are store text inside a Markdown link: escaped and
+    # encoded here, before the byte cap is applied, so the cap counts what is written.
+    link = f"- [{escape_text(mf.name)}]({encode_path(mf.rel_path)})"
+    desc = inert_text(mf.description.strip())
     if not desc:
-        return f"- [{mf.name}]({mf.rel_path})"
-    bullet = f"- [{mf.name}]({mf.rel_path}): {desc}"
+        return link
+    bullet = f"{link}: {desc}"
     if len(bullet.encode("utf-8")) <= POINTER_LINE_BYTE_CAP:
         return bullet
     # Whole line exceeds the cap: truncate the description hook to fit. The full
     # description stays in frontmatter + the recall index (authoritative), so this
     # is lossless for recall and only shortens the human-browsable MEMORY.md hook.
-    prefix = f"- [{mf.name}]({mf.rel_path}): "
+    prefix = f"{link}: "
     budget = POINTER_LINE_BYTE_CAP - len(prefix.encode("utf-8"))
     if budget <= 3:
         # No room for a meaningful hook after the title/path prefix: omit the hook
         # entirely rather than append an over-cap description. Respects the cap as
         # far as possible; if the title/path alone exceeds it, that overrun is
         # unavoidable and attributable to the title/path, not the hook.
-        return f"- [{mf.name}]({mf.rel_path})"
+        return link
     return prefix + _truncate_hook(desc, budget)
 
 

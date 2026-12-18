@@ -394,9 +394,9 @@ def test_export_tier_gate_known_below_still_passes():
 
 
 def test_default_spec_version_is_not_stale():
-    """Regression for config-03: the default spec_version a fresh repo inherits
-    must track the shipping package, not the old hardcoded 0.4.0."""
-    from memforge import __version__
+    """Regression for config-03: the default spec_version is the folder format
+    this tool reads and writes (the package version is a separate number)."""
+    from memforge.constants import FOLDER_FORMAT_VERSION
 
     assert DEFAULTS["spec_version"] != "0.4.0"
-    assert DEFAULTS["spec_version"] == __version__
+    assert DEFAULTS["spec_version"] == FOLDER_FORMAT_VERSION == "2.0.0"

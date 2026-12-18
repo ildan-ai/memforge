@@ -19,7 +19,7 @@ from memforge._sync_git import (
     Fail, Isolation, Refused, Store, SyncError, resolve_tools, tool_line,
 )
 from memforge._sync_verify import (
-    MODE_LINES, RELEASED_MODES, CommitInfo, Verifier, parse_commit,
+    COMMIT_MAX_BYTES, MODE_LINES, RELEASED_MODES, CommitInfo, Verifier, parse_commit,
 )
 
 STATE_KEY = "memforge.verifiedHead"
@@ -56,17 +56,41 @@ def _pin(store: Store, trust_head: str | None, adopt_local: bool) -> str:
     return value
 
 
+def _read_commit(iso: Isolation, commit: str, shallow: bool) -> bytes:
+    """The raw commit, read only once its header shows a commit of at most COMMIT_MAX_BYTES.
+
+    The size is decided before the read because the read happens before any
+    signature check: a commit anyone can push must not make every receiver
+    read it whole. git itself still downloads and parses the object.
+    """
+    # One call answers type and size; an object that is not there answers "missing".
+    probe = iso.git("cat-file", "--batch-check=%(objecttype) %(objectsize)", stdin=f"{commit}\n".encode())
+    answer = probe.out.decode("ascii", "replace").strip().split(" ")
+    if probe.rc != 0 or len(answer) not in (2, 3):
+        raise SyncError("git_failed", f"git cat-file --batch-check {commit}: {probe.err.strip()}")
+    if answer[-1] == "missing":
+        if shallow:
+            raise Refused("shallow_range", f"commit {commit} is not present in this shallow clone")
+        raise SyncError("object_missing", f"commit {commit} is not present")
+    name, size = answer
+    if name != "commit":
+        raise SyncError("bad_commit", f"{commit} is a {name}, not a commit")
+    if not size.isdigit():
+        raise SyncError("git_failed", f"git cat-file --batch-check {commit}: size {size!r}")
+    if int(size) > COMMIT_MAX_BYTES:
+        raise Refused("commit_too_large", f"commit object is {size} bytes, over the {COMMIT_MAX_BYTES}-byte limit", commit)
+    result = iso.git("cat-file", "commit", commit)
+    if result.rc != 0:
+        raise SyncError("object_missing", f"commit {commit} is not present")
+    return result.out
+
+
 def _first_parent_range(iso: Isolation, start: str, head: str, shallow: bool) -> list[CommitInfo]:
     """Commits after `start` up to `head` on the first-parent chain, oldest first."""
     chain: list[CommitInfo] = []
     current = head
     while current != start:
-        result = iso.git("cat-file", "commit", current)
-        if result.rc != 0:
-            if shallow:
-                raise Refused("shallow_range", f"commit {current} is not present in this shallow clone")
-            raise SyncError("object_missing", f"commit {current} is not present")
-        info = parse_commit(current, result.out)
+        info = parse_commit(current, _read_commit(iso, current, shallow))
         chain.append(info)
         if info.parent is None:
             raise Refused("history_rewrite", f"verified start {start} is not on the first-parent history of {head}")
@@ -143,6 +167,16 @@ def _sync(root: Path, trust_head: str | None, adopt_local: bool, check: bool,
     if not os.path.isabs(toplevel) or os.path.realpath(root) != os.path.realpath(toplevel):
         raise SyncError("root_not_toplevel",
                         f"{root} is not the top level of its repository ({toplevel}); one verifiedHead serves one store")
+    # The state key lives in the config every work tree of a repository shares,
+    # so a linked work tree would read and write the main checkout's pin. A
+    # submodule or a repository whose `.git` is a file has its own git folder,
+    # which is also its common one.
+    git_dir = store.must("rev-parse", "--path-format=absolute", "--git-dir")
+    common_dir = store.must("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if os.path.realpath(git_dir) != os.path.realpath(common_dir):
+        raise SyncError("linked_worktree",
+                        f"{root} is a linked work tree; sync from a clone of the repository, "
+                        "or from its main work tree when it has one")
 
     # 1. Start.
     if trust_head and adopt_local:
@@ -163,7 +197,21 @@ def _sync(root: Path, trust_head: str | None, adopt_local: bool, check: bool,
 
     # 2. Fetch the branch the local upstream setting names.
     remote, branch_ref = _upstream(store)
-    fetch = store.git("fetch", "--no-recurse-submodules", "--no-write-fetch-head", remote, branch_ref)
+    # The remote's own settings (`remote.<name>.uploadpack`, `.vcs`, `.proxy`)
+    # name programs git would run, and a copied store carries them. The fetch
+    # takes only the URL from the store and gives the refspec itself; the
+    # upload-pack program is fixed, and the user's own config supplies the
+    # ssh, proxy, askpass and credential programs (`trusted_fetch_setup`).
+    tracking = store.git("rev-parse", "--symbolic-full-name", "@{upstream}")
+    if tracking.rc != 0 or not tracking.out.strip():
+        raise SyncError("no_upstream", "the upstream branch has no remote-tracking ref")
+    url = store.git("remote", "get-url", remote)
+    target = url.out.decode("utf-8", "replace").strip() if url.rc == 0 and url.out.strip() else remote
+    fetch = store.git(
+        "fetch", "--no-recurse-submodules", "--no-write-fetch-head", "--upload-pack=git-upload-pack",
+        "--", target, f"+{branch_ref}:{tracking.out.decode('utf-8', 'replace').strip()}",
+        network=True, remote=target,
+    )
     if fetch.rc != 0:
         raise SyncError("fetch_failed", fetch.err.strip())
     fetched = store.must("rev-parse", "--verify", "@{upstream}^{commit}")

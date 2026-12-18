@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from memforge._programs import find_program_outside, git_env
+from memforge._worktree_state import WorktreeStateError, changed_paths
 from memforge.bundle import (
     competing_claim_topics,
     read_memory,
@@ -116,8 +117,10 @@ class BuiltTree:
 # ---------------------------------------------------------------------------
 
 
-def _git(git: str, top: Path, *args: str) -> subprocess.CompletedProcess:
-    """Run a git command and return the completed process.
+def _git(git: str, top: Path, *args: str, network: bool = False, signing: bool = False) -> subprocess.CompletedProcess:
+    """Run a git command and return the completed process. `network` lets
+    git use a transport, for the one local clone that needs it; `signing` is
+    for the call that creates a commit.
 
     Raises ``BuildError`` on failure with the first 500 characters of stderr.
     """
@@ -125,7 +128,8 @@ def _git(git: str, top: Path, *args: str) -> subprocess.CompletedProcess:
         result = subprocess.run(
             [git, "--literal-pathspecs", "-C", str(top), *args],
             capture_output=True,
-            env=git_env(),
+            env=git_env(network=network, signing_git=git if signing else None,
+                         signing_repo=top),
         )
     except OSError as e:
         raise BuildError(
@@ -771,18 +775,14 @@ def build(folder: Path) -> Iterator[BuiltTree]:
             config_pathspec = ".memforge/config.yaml"
         else:
             config_pathspec = f"{folder_rel}/.memforge/config.yaml"
-        result = subprocess.run(
-            [git, "--literal-pathspecs", "-C", str(top), "status",
-             "--porcelain=v1", "--untracked-files=all", "--ignored",
-             "--", config_pathspec],
-            capture_output=True,
-            env=git_env(),
-        )
-        if result.stdout and result.stdout.strip():
+        try:
+            dirty = sorted(changed_paths(git, top, config_pathspec, ignored=True))
+        except WorktreeStateError as exc:
+            raise BuildError(str(exc)) from None
+        if dirty:
             raise BuildRefused(
                 "dirty_config",
-                f"config.yaml has uncommitted changes: "
-                f"{result.stdout.decode('utf-8', errors='replace').strip()[:200]}",
+                f"config.yaml has uncommitted changes: {', '.join(dirty)[:200]}",
             )
 
         # archive_target_exists: .archive in working tree or HEAD

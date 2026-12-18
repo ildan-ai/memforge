@@ -13,6 +13,13 @@ tools flag overruns as warnings, never hard errors.
 
 from __future__ import annotations
 
+# The folder format a store's `.memforge/config.yaml` names in `spec_version`.
+# It is a number of its own, not the package version and not the spec revision:
+# package 3.0.0 and spec 3.0.0 still read and write folder format 2.0.0. The
+# major decides which tools may read a folder, so every reader compares with it.
+FOLDER_FORMAT_VERSION = "2.0.0"
+FOLDER_FORMAT_MAJOR = 2
+
 # UTF-8 byte budget for a single ``MEMORY.md`` pointer line (`- [title](path): hook`).
 # Keeps the index terminal-readable; the index generator truncates the hook
 # excerpt to fit (lossless for recall, which surfaces the frontmatter

@@ -94,7 +94,7 @@ The spec allows both. Pick the one that matches your operator's expectations. De
 
 ## Deployment guidance
 
-The spec acknowledges that Tier 2 (commit-log) audit invariants can be partially evaded by a writer with force-push privileges who rewrites the entire audit window. Tier 1 (HEAD-pure) invariants survive force-push, but a sophisticated rewrite can produce a HEAD that satisfies all Tier 1 rules while erasing the commit-log evidence of how it got there.
+The spec acknowledges that Tier 2 (commit-log) audit invariants can be partially evaded by a writer with force-push privileges who rewrites the commits that hold a violation, or the whole history. Tier 1 (HEAD-pure) invariants survive force-push, but a sophisticated rewrite can produce a HEAD that satisfies all Tier 1 rules while erasing the commit-log evidence of how it got there.
 
 The mitigation is at the git provider, not in MemForge. If your deployment has any of: untrusted writers, multi-tenant memory repos, regulated content, or any setting where adversarial writers are a realistic threat, configure the canonical branch with:
 
