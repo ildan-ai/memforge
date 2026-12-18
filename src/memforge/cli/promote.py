@@ -147,7 +147,7 @@ def _commit_folder(git: str, folder: Path, message: str, paths: list[Path]) -> N
     subprocess.run(
         [git, "--literal-pathspecs", "-C", str(folder), "commit", "-q", "-o", "-m", message,
          "--", *relpaths],
-        env=git_env(),
+        env=git_env(signing_git=git, signing_repo=folder),
         check=True,
     )
     head = subprocess.check_output(

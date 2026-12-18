@@ -371,21 +371,26 @@ def _ssh_signers(text: str, store: Path) -> list[Span]:
 # ---- the waiver list -----------------------------------------------------
 
 _WAIVER_ITEM = re.compile(r"[ \t]*-[ \t]+([\"']?)([0-9a-f]{40}|[0-9a-f]{64})\1[ \t]*(?:#.*)?")
+_WAIVER_BASELINE = re.compile(r"waived_through:[ \t]+([\"'])([0-9a-fA-F]{40}|[0-9a-fA-F]{64})\1[ \t]*(?:#.*)?")
 _TOP_KEY = re.compile(r"([^:#\s][^:]*):(?:\s|$)")
 
 
 def _waivers(text: str, store: Path) -> list[Span]:
-    # A list item directly under the top-level `waived_commits` key whose whole
-    # value is a full commit id and is an element of the parsed list.
+    # A list item directly under the top-level `waived_commits` key, and the
+    # quoted value of the top-level `waived_through` key, whose whole value is a
+    # full commit id and is the parsed value (or an element of the parsed list).
     try:
         data = load_bounded(text)
     except Exception:  # any load failure means the file is not read as ours
         return []
-    listed = data.get("waived_commits") if isinstance(data, dict) else None
-    if not isinstance(listed, list):
+    if not isinstance(data, dict):
         return []
-    members = {item for item in listed if isinstance(item, str)}
+    listed = data.get("waived_commits")
+    members = {item for item in listed if isinstance(item, str)} if isinstance(listed, list) else set()
+    baseline = data.get("waived_through")
     spans: list[Span] = []
+    baseline_spans: list[Span] = []
+    baseline_lines = 0
     key: Optional[str] = None
     for offset, line in _lines(text):
         if line and line[0] not in " \t#":
@@ -396,11 +401,18 @@ def _waivers(text: str, store: Path) -> list[Span]:
             else:
                 m = _TOP_KEY.match(line)
                 key = m.group(1) if m else None
+                if key == "waived_through":
+                    baseline_lines += 1
+                    m = _WAIVER_BASELINE.fullmatch(line)
+                    if m and m.group(2) == baseline:
+                        baseline_spans.append((offset + m.start(2), offset + m.end(2)))
         if key != "waived_commits":
             continue
         m = _WAIVER_ITEM.fullmatch(line)
         if m and m.group(2) in members:
             spans.append((offset + m.start(2), offset + m.end(2)))
+    if baseline_lines == 1:  # a key given twice is left to the scan
+        spans.extend(baseline_spans)
     return spans
 
 

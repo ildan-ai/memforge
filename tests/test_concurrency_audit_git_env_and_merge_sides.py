@@ -193,10 +193,10 @@ def test_merge_that_keeps_the_branch_resolve_beside_a_main_description_edit_audi
     assert [m for s, m in findings if s == "MAJOR"] == []
 
 
-# ---------- the branch's commits must be inside the audited window ----------
+# ---------- the branch's commits must have been judged ----------
 
 
-def test_merge_of_a_branch_change_older_than_the_window_is_a_blocker(store):
+def test_an_old_branch_change_is_reported_on_its_own_commit_not_on_the_merge(store):
     repo, memory = store
     _git(repo, "branch", "side")
     (repo / "main.txt").write_text("main\n", encoding="utf-8")
@@ -206,12 +206,36 @@ def test_merge_of_a_branch_change_older_than_the_window_is_a_blocker(store):
     _git(repo, "checkout", "-q", "main")
     _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
 
-    blockers = _blockers(tier2_findings(memory, audit_window_days=30))
+    blockers = _blockers(tier2_findings(memory))
 
-    assert not any("old edit b" in m for m in blockers)
+    assert any("old edit b" in m and "status->superseded transition" in m for m in blockers)
+    assert not any("Merge branch" in m for m in blockers)
+
+
+def test_a_merge_keeps_the_finding_of_a_branch_commit_that_was_not_judged(store, monkeypatch):
+    from memforge.cli import _concurrency_audit as audit
+
+    repo, memory = store
+    _git(repo, "branch", "side")
+    (repo / "main.txt").write_text("main\n", encoding="utf-8")
+    _commit(repo, "main work")
+    _git(repo, "checkout", "-q", "side")
+    branch_commit = _hand_supersede(repo, memory, "edit b on the branch")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
+    real = audit._changed_paths
+
+    def cannot_list_the_branch_commit(repo_, sha, parents):
+        return None if sha == branch_commit else real(repo_, sha, parents)
+
+    monkeypatch.setattr(audit, "_changed_paths", cannot_list_the_branch_commit)
+
+    findings = tier2_findings(memory)
+
+    assert any(s == "BLOCKER" and branch_commit[:8] in m and "NOT evaluated" in m for s, m in findings)
     assert any(
         "Merge branch" in m and "status->superseded transition" in m and "b.md" in m
-        for m in blockers
+        for m in _blockers(findings)
     )
 
 
@@ -227,7 +251,7 @@ def test_merge_of_a_branch_with_an_old_unrelated_commit_and_a_new_resolve_audits
     _git(repo, "checkout", "-q", "main")
     _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
 
-    findings = tier2_findings(memory, audit_window_days=30)
+    findings = tier2_findings(memory)
 
     assert _blockers(findings) == []
     assert [m for s, m in findings if s == "MAJOR"] == []

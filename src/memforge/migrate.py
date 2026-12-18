@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from memforge._programs import find_program_outside
+from memforge._worktree_state import changed_paths
 from memforge._terminal import visible
 from memforge._sync_verify import LIST_DIR, LIST_FILES
 from memforge.bundle_build import (
@@ -557,6 +558,10 @@ def auto_refusal(plan: Plan) -> Refusal | None:
     return None
 
 
+#: Where an old audit finding is explained and accepted; printed with every `audit_blocker`.
+AUDIT_BLOCKER_DOC = "docs/audit-every-commit.md"
+
+
 def refusal_notice(refusal: Refusal) -> str:
     """One-line notice for *refusal*, without the detail text.
 
@@ -564,10 +569,13 @@ def refusal_notice(refusal: Refusal) -> str:
     line; the code alone tells the user where to look, and
     ``memforge migrate --dry-run`` prints the full plan.
     """
-    return (
+    notice = (
         f"memforge: store stays on the 1.x format ({refusal.code}); "
         f"run `memforge migrate --dry-run` for the plan"
     )
+    if refusal.code == "audit_blocker":
+        notice += f"; to accept an old finding, see {AUDIT_BLOCKER_DOC}"
+    return notice
 
 
 # ---------------------------------------------------------------------------
@@ -633,8 +641,10 @@ def uncommitted_changes(folder: Path) -> int | None:
             return None
         rel = _folder_rel(folder, top)
         prefix = "" if rel == "." else rel.rstrip("/") + "/"
+        # Not `git status`: this runs under --dry-run, and status would run the
+        # clean filter the repository's own config names.
         return sum(
-            1 for path in _status_map(git, top)
+            1 for path in changed_paths(git, top)
             if path.startswith(prefix) and not path.startswith(prefix + ".memforge/")
         )
     except (BuildError, OSError):

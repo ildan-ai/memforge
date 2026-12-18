@@ -16,7 +16,13 @@ from pathlib import Path
 
 from memforge._terminal import terminal_safe, visible
 from memforge.bundle_revert import plan_revert, revert
-from memforge.migrate import auto_refusal, migrate, plan_migration, uncommitted_changes
+from memforge.migrate import (
+    AUDIT_BLOCKER_DOC,
+    auto_refusal,
+    migrate,
+    plan_migration,
+    uncommitted_changes,
+)
 
 
 # Codes whose detail is a list built from clean lines, one item per line. The
@@ -140,6 +146,8 @@ def _dry_run(folder: Path, args: argparse.Namespace) -> int:
             print(f"  {refusal.code}")
         for line in rest:
             print(f"    {line}")
+        if refusal.code == "audit_blocker":
+            print(f"    to accept an old finding, see {AUDIT_BLOCKER_DOC}")
     return 1
 
 
@@ -163,6 +171,8 @@ def _run(folder: Path, args: argparse.Namespace) -> int:
     print(f"memforge migrate: not migrated ({outcome.code}){shown}", file=sys.stderr)
     for line in rest:
         print(f"  {line}", file=sys.stderr)
+    if outcome.code == "audit_blocker":
+        print(f"to accept an old finding, see {AUDIT_BLOCKER_DOC}", file=sys.stderr)
     print(
         "run memforge migrate --dry-run for the plan",
         file=sys.stderr,

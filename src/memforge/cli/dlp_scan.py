@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
 from memforge._terminal import terminal_safe, visible
-from memforge._programs import ProgramInFolder, find_program_outside
+from memforge._programs import ProgramInFolder, find_program_outside, pin_git_env
 from memforge.cli._dlp_public_values import mask_public_values
 from memforge.discovery import LinkReadRefused, access_error, read_bytes_no_follow
 from memforge.paths import ARCHIVE_DIRNAMES
@@ -783,6 +783,13 @@ class StagedScanError(Exception):
 _GITLINK_MODE = b"160000"
 
 
+def _staged_git_env() -> dict[str, str]:
+    """The environment as it is, with the pins that keep the repository's own
+    config from starting a program. The variables a commit hook passes (the
+    index in use) must reach git, so none is removed."""
+    return pin_git_env(dict(os.environ))
+
+
 def staged_blobs() -> list[tuple[Path, Optional[bytes], list[Finding]]]:
     """Return (path, staged content, problems) for each staged file.
 
@@ -806,6 +813,7 @@ def staged_blobs() -> list[tuple[Path, Optional[bytes], list[Finding]]]:
              "--diff-filter=ACMT"],
             capture_output=True,
             check=True,
+            env=_staged_git_env(),
         ).stdout
     except (subprocess.CalledProcessError, OSError) as exc:
         raise StagedScanError(str(exc)) from exc
@@ -823,6 +831,7 @@ def staged_blobs() -> list[tuple[Path, Optional[bytes], list[Finding]]]:
                 [git, "cat-file", "blob", f":0:{name}"],
                 capture_output=True,
                 check=True,
+                env=_staged_git_env(),
             ).stdout
         except (subprocess.CalledProcessError, OSError) as exc:
             out.append((path, None, [

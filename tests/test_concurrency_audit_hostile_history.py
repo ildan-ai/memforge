@@ -249,6 +249,6 @@ def test_wildcard_file_name_does_not_pull_old_commits_into_a_merge_judgment(stor
     _git(repo, "checkout", "-q", "main")
     _git(repo, "merge", "-q", "--no-ff", "--no-edit", "side")
 
-    findings = tier2_findings(memory, audit_window_days=30)
+    findings = tier2_findings(memory)
 
     assert _severity(findings, "BLOCKER") == []

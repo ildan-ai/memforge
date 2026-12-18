@@ -20,13 +20,26 @@ import re
 import sys
 from typing import Any, Callable, TypeVar
 
-_STREAM_UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
-_FIELD_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+# A lone surrogate is how Python holds a byte of a file name that is not UTF-8
+# (`os.fsdecode`). It cannot be encoded for output, so it is shown as the byte.
+_STREAM_UNSAFE = re.compile(r"[\ud800-\udfff\x00-\x08\x0b-\x1f\x7f-\x9f  ]")
+_FIELD_UNSAFE = re.compile(r"[\ud800-\udfff\x00-\x1f\x7f-\x9f  ]")
 
 
 def _escape(match: "re.Match[str]") -> str:
     code = ord(match.group())
+    if 0xDC80 <= code <= 0xDCFF:
+        return f"\\x{code - 0xDC00:02x}"
     return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def without_surrogates(text: str) -> str:
+    """`text` with each lone surrogate shown as the byte it stands for, so the
+    text encodes in any output format, JSON included."""
+    return _LONE_SURROGATE.sub(_escape, text)
 
 
 def visible(value: Any) -> str:

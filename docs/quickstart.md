@@ -2,7 +2,7 @@
 
 Single-person setup: from a fresh `pip install` to a working memory store, a clean audit and recall. About 5 minutes.
 
-Sharing the store with other people or agents? Add commit trust once the basics work. See [Team setup](./team-bootstrap.md). Coming from an older version? See [Migrating to 2.0](./migrating-to-2.0.md) and [Migrating to 1.0](./migrating-to-1.0.md).
+Sharing the store with other people or agents? Add commit trust once the basics work. See [Team setup](./team-bootstrap.md). Coming from an older version? See [Upgrading to 3.0](./upgrading-to-3.0.md), [Migrating to 2.0](./migrating-to-2.0.md) or [Migrating to 1.0](./migrating-to-1.0.md).
 
 ## Supported platforms
 
@@ -62,6 +62,8 @@ memory-audit --strict --path .
 ```
 
 `--path` names the store to check. Without it, both commands use the default folders (the resolution order is under "60-second install" in the README), not the folder you are in.
+
+In a repository that has no commit yet, the audit prints `Tier 2 ... SKIPPED` and says the commit-log checks were not evaluated, and it still exits 0. A clean audit there covers the files only. Commit once and run it again to judge the history.
 
 After a `memforge-resolve`, run this routine again: the resolve commit leaves `MEMORY.md` alone, so its competing-claims block is stale until `memory-index-gen` runs. The superseded memory keeps its pointer in `MEMORY.md`, as every top-level memory outside `archive/` does.
 
@@ -131,7 +133,7 @@ You will see "now run `git add` + `git commit -m 'memforge: ...'`" instructions 
 - `memforge: resolve <decision_topic>` - the only commit that may transition memories to `status: superseded` for that topic.
 - `memforge: snooze <decision_topic>` / `memforge: config` / `memforge: alias <topic>` / `memforge: waiver` - each scoped to its own file.
 
-What `memory-audit` checks of this, over the last 30 days of commits: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. The commit-msg hook below catches a wrong prefix before the commit lands.
+What `memory-audit` checks of this, over every commit reachable from HEAD: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. An old finding you accept is waived in the waiver file: `waived_through: "<full commit id>"` waives the findings of that commit and the ones before it (see `docs/audit-every-commit.md`). The commit-msg hook below catches a wrong prefix before the commit lands.
 
 Always use the prefix the CLI suggests.
 
@@ -213,7 +215,7 @@ This works for **any** IDE (every adapter versions via git). Claude Code can gat
 
 As a memory set grows, loading the whole `MEMORY.md` into every session gets expensive and the one-line pointers are too terse to reliably surface the right memory. Recall is an alternative: on a query (for example the user's prompt), surface only the descriptions of the memories whose triggers match.
 
-Build the recall index (a derived local cache at `.memforge/recall-index.json`; no tool commits it):
+Build the recall index (a derived local cache at `.memforge/recall-index.json`; no tool commits it, but `git add -A` does, so add that path to `.gitignore` first):
 
 ```bash
 memory-index-gen --with-recall-index --path ~/.memforge/global-memory
@@ -256,5 +258,5 @@ For multi-person setup, see [`team-bootstrap.md`](./team-bootstrap.md).
 - **`memforge sync` says `no_pin`**: this is a first sync. Pass `--trust-head <commit>` or `--adopt-local`. See [Team setup](./team-bootstrap.md#troubleshooting).
 - **`memforge sync` says `no_upstream`**: the branch has no upstream. Push with `git push -u origin <branch>`, or run `git branch --set-upstream-to origin/<branch>`, then sync again.
 - **A removed command prints a removal notice**: 1.0 removed the old key-system commands. See [Migrating to 1.0](./migrating-to-1.0.md).
-- **The store stays on the 1.0 format**: `memforge migrate --dry-run` names each reason. An `audit_blocker` means `memory-audit --strict --path .` reports a BLOCKER to fix first. A `shared_store` means the store has a remote or a signer list, so it migrates only by hand.
+- **The store stays on the 1.0 format**: `memforge migrate --dry-run` names each reason. An `audit_blocker` means `memory-audit --strict --path .` reports a BLOCKER. If it names an old commit, that commit cannot be edited without a force-push: accept it with the baseline in [Upgrading: audit judges every commit](./audit-every-commit.md). Otherwise fix the finding first. A `shared_store` means the store has a remote or a signer list, so it migrates only by hand.
 - **A tool says it does not write 2.0 yet**: `memory-promote`, `memory-rollup`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store. See [Migrating to 2.0](./migrating-to-2.0.md).

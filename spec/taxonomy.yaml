@@ -154,9 +154,9 @@ statuses:
   active: { description: Current state, surfaces normally. Default when absent. }
   proposed: { description: Under review. Surfaces with draft tag. }
   gated: { description: Contingent on external decision. Surfaces normally; gate-watch applies. }
-  superseded: { description: Replaced. superseded_by required. Generator archives. }
-  dropped: { description: Premise no longer applies; not replaced. Generator archives. }
-  archived: { description: Terminal. Lives in archive/. Excluded from integrity check. }
+  superseded: { description: Replaced. superseded_by required. A 1.x generator archives; from 2.0.0 the file stays at its path. }
+  dropped: { description: Premise no longer applies; not replaced. A 1.x generator archives; from 2.0.0 the file stays at its path. }
+  archived: { description: Terminal. A 1.x generator moved it into archive/; in a 2.0 folder no operation moves a memory there. Excluded from integrity check. }
 
 # Tier values.
 tiers:

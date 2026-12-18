@@ -308,7 +308,7 @@ def test_tier2_status_transition_without_prefix_blocker(tmp_path: Path):
     _git(tmp_path, "add", "-A")
     _git(tmp_path, "commit", "-q", "-m", "evil: bypass resolve")
 
-    blockers, _, _ = run_concurrency_audit(memory, audit_window_days=30)
+    blockers, _, _ = run_concurrency_audit(memory)
     msgs = [m for _, m in blockers]
     # Tier 2 fires either status->superseded or superseded_by write
     assert any("transition" in m or "superseded_by write" in m for m in msgs)
@@ -335,7 +335,7 @@ def test_tier2_resolve_prefix_passes(tmp_path: Path):
     _git(tmp_path, "add", "-A")
     _git(tmp_path, "commit", "-q", "-m", "memforge: resolve t1")
 
-    blockers, _, _ = run_concurrency_audit(memory, audit_window_days=30)
+    blockers, _, _ = run_concurrency_audit(memory)
     msgs = [m for _, m in blockers]
     # Tier 2 should NOT fire for the recognized prefix
     assert not any("without `memforge: resolve`" in m for m in msgs)

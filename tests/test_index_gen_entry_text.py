@@ -114,7 +114,7 @@ def test_file_name_with_a_forged_header_is_refused(tmp_path, capsys):
 
 @pytest.mark.parametrize("value, shown", [
     ('"line one\\nline two\\r\\nthree"', "line one line two  three"),
-    ('"clear \\e[2J screen"', "clear  [2J screen"),
+    ('"clear \\e[2J screen"', "clear  \\[2J screen"),
     ('"tab\\there"', "tab here"),
 ])
 def test_line_breaks_and_control_characters_become_spaces(tmp_path, capsys, value, shown):
@@ -138,9 +138,9 @@ def test_topic_with_a_line_break_stays_on_its_heading(tmp_path, capsys):
 
 @pytest.mark.parametrize("field, value, shown", [
     ("name", "2024", "- [2024](hostile.md): a well-formed neighbour"),
-    ("name", "[x]", "- [['x']](hostile.md): a well-formed neighbour"),
+    ("name", "[x]", "- [\\['x'\\]](hostile.md): a well-formed neighbour"),
     ("name", "{a: 1}", "- [{'a': 1}](hostile.md): a well-formed neighbour"),
-    ("description", "[a]", "- [good](hostile.md): ['a']"),
+    ("description", "[a]", "- [good](hostile.md): \\['a'\\]"),
     ("description", "{a: 1}", "- [good](hostile.md): {'a': 1}"),
     ("description", "5", "- [good](hostile.md): 5"),
 ])

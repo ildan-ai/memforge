@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # find_program is imported from here by other modules.
-from memforge._programs import ProgramInFolder, find_program, find_program_outside, git_env  # noqa: F401
+from memforge._programs import (  # noqa: F401
+    FetchConfigError, ProgramInFolder, find_program, find_program_outside, git_env,
+)
 
 TIMEOUT_SECONDS = 120
 
@@ -59,10 +61,10 @@ class Result:
 
 
 def run(argv: list[str], *, env: dict[str, str], cwd: str | None = None,
-        timeout: int = TIMEOUT_SECONDS) -> Result:
+        timeout: int = TIMEOUT_SECONDS, stdin: bytes | None = None) -> Result:
     try:
         proc = subprocess.run(
-            argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+            argv, env=env, cwd=cwd, input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
             capture_output=True, timeout=timeout, check=False,
         )
     except FileNotFoundError as exc:
@@ -151,8 +153,12 @@ class Store:
         self.git_path = git
         self.root = root
 
-    def git(self, *args: str) -> Result:
-        return run([self.git_path, *args], env=git_env(), cwd=str(self.root))
+    def git(self, *args: str, network: bool = False, remote: str | None = None) -> Result:
+        try:
+            env = git_env(network=network, fetch_git=self.git_path, fetch_repo=self.root, fetch_remote=remote)
+        except FetchConfigError as exc:
+            raise SyncError(exc.reason, exc.detail) from None
+        return run([self.git_path, *args], env=env, cwd=str(self.root))
 
     def must(self, *args: str) -> str:
         result = self.git(*args)
@@ -219,12 +225,12 @@ class Isolation:
         return env
 
     def git(self, *args: str, config: tuple[tuple[str, str], ...] = (),
-            extra_env: dict[str, str] | None = None) -> Result:
+            extra_env: dict[str, str] | None = None, stdin: bytes | None = None) -> Result:
         pins: list[str] = []
         for key, value in config:
             pins += ["-c", f"{key}={value}"]
         return run([self._git, f"--git-dir={self.gitdir}", *pins, *args],
-                   env=self.env(extra_env), cwd=self.root)
+                   env=self.env(extra_env), cwd=self.root, stdin=stdin)
 
     def write_temp(self, data: bytes) -> str:
         self._counter += 1
