@@ -46,9 +46,11 @@ import argparse
 import datetime as _datetime
 import os
 import re
+import shlex
 import stat
 import sys
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -99,7 +101,7 @@ GENERATED_HEADER = (
 # description excerpt) is truncated to fit. The full description remains authoritative
 # in the file frontmatter and the recall index, so truncating the hook is lossless for
 # recall. S5: single-sourced in memforge.constants alongside audit + validate.
-from memforge.constants import POINTER_LINE_BYTE_CAP  # noqa: E402
+from memforge.constants import MEMORY_MD_LINE_CAP, POINTER_LINE_BYTE_CAP  # noqa: E402
 from memforge._terminal import terminal_safe, visible  # noqa: E402
 
 
@@ -1098,23 +1100,12 @@ def render(
     lines.append("")
     if pinned:
         lines.append("## Pinned")
-        lines.append("")
         for mf in sorted(pinned, key=lambda f: f.name.lower()):
             lines.append(_bullet(mf))
         lines.append("")
-    if rest_sorted:
-        current_topic: Optional[str] = None
-        topic_header_emitted = False
-        for mf in rest_sorted:
-            t = mf.topic or "untopic"
-            if t != current_topic:
-                if topic_header_emitted:
-                    lines.append("")
-                lines.append(f"## topic:{inert_text(t)}" if mf.topic else "## (no topic)")
-                lines.append("")
-                current_topic = t
-                topic_header_emitted = True
-            lines.append(_bullet(mf))
+    for heading, group in _sections(rest_sorted):
+        lines.append(heading)
+        lines.extend(_bullet(mf) for mf in group)
         lines.append("")
     # v0.4.0+: emit competing-claim block when any decision_topic group has
     # 2+ live members. Empty otherwise.
@@ -1129,6 +1120,39 @@ def render(
         lines.append("```")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _sections(rest_sorted: list[MemoryFile]) -> list[tuple[str, list[MemoryFile]]]:
+    """(heading, pointers) per section. Topics with one pointer each share a
+    section, so a long tail of them does not cost a heading apiece."""
+    groups: dict[str, list[MemoryFile]] = {}
+    for mf in rest_sorted:
+        heading = f"## topic:{inert_text(mf.topic)}" if mf.topic else "## (no topic)"
+        groups.setdefault(heading, []).append(mf)
+    singles = [heading for heading, group in groups.items() if len(group) == 1]
+    if len(singles) < 2:
+        return list(groups.items())
+    shared = [groups.pop(heading)[0] for heading in singles]
+    return [*groups.items(), ("## Other topics", shared)]
+
+
+def _cap_warning(folder: Path, output: str, files: list[MemoryFile]) -> None:
+    """Say on stderr that MEMORY.md is over its line cap, and how to shrink it."""
+    count = len(output.splitlines())
+    if count <= MEMORY_MD_LINE_CAP:
+        return
+    topics = Counter(
+        mf.topic for mf in files if mf.topic and not mf.pinned and "/" not in mf.rel_path
+    )
+    largest = ", ".join(
+        f"{inert_text(topic)} ({n})"
+        for topic, n in sorted(topics.items(), key=lambda item: (-item[1], item[0]))[:5]
+    )
+    sys.stderr.write(
+        f"warning: {visible(folder / 'MEMORY.md')} is {count} lines, over the "
+        f"{MEMORY_MD_LINE_CAP}-line cap. Largest root topics: {visible(largest) or 'none'}.\n"
+        f"warning: roll them up with: memory-rollup --path {shlex.quote(str(folder))} sweep\n"
+    )
 
 
 def _truncate_hook(desc: str, budget: int) -> str:
@@ -1450,6 +1474,7 @@ def _process(
         sys.stderr.write(f"error: {shown}: cannot write MEMORY.md: {visible(exc.strerror or exc)}\n")
         return 1
     print(f"WROTE {visible(target)} ({len(files)} index files)")
+    _cap_warning(folder, output, files)
     _warn_parentless(folder)
     if two_oh:
         if _write_okf_indexes(folder, okf) != 0:

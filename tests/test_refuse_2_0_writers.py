@@ -109,33 +109,6 @@ def test_backfill_refuses_on_broken_config(tmp_path, capsys) -> None:
     assert _snapshot(folder) == before
 
 
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_rollup_create_refuses_on_2_0(tmp_path, capsys, dry_run) -> None:
-    pair = make_pair(tmp_path)
-    before = _snapshot(pair.two)
-    rc = rollup.cmd_create(
-        pair.two,
-        "grp",
-        [Path("decision_a.md"), Path("detail_c.md")],
-        None,
-        None,
-        dry_run,
-    )
-    assert rc == 2
-    assert capsys.readouterr().err == _refusal("memory-rollup create")
-    assert _snapshot(pair.two) == before
-    assert not (pair.two / "grp").exists()
-
-
-def test_rollup_undo_refuses_on_2_0(tmp_path, capsys) -> None:
-    pair = make_pair(tmp_path)
-    (pair.two / rollup.HISTORY_DIRNAME).mkdir()
-    before = _snapshot(pair.two)
-    assert rollup.cmd_undo(pair.two, "grp", False) == 2
-    assert capsys.readouterr().err == _refusal("memory-rollup undo")
-    assert _snapshot(pair.two) == before
-
-
 def test_rollup_undo_on_2_0_without_history_touches_nothing(tmp_path, capsys) -> None:
     pair = make_pair(tmp_path)
     before = _snapshot(pair.two)

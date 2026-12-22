@@ -232,7 +232,7 @@ The 13 key-system commands from 0.5.x (`init-operator`, `operator-registry`, `ro
 | `memory-link-rewriter` | UID-based cross-folder link integrity (`check`, `rename`, `rename-batch`, `upgrade`). `rename`/`rename-batch` also rewrite `[[wikilinks]]` (including `[[token\|display]]`) so a rename does not orphan inbound wikilinks. |
 | `memory-audit-log` | Append-only hash chain. `verify` detects accidental corruption and an edit that does not recompute the chain. It does not detect a rewrite or truncation by someone who can write the file; keep the log in the signed store or ship it off the machine for that. JSONL on disk, exports CEF for SIEM. |
 | `memory-dedup` | LLM-backed near-duplicate detection. Local-only by default; reports candidates, never writes. |
-| `memory-rollup` | Bulk-move primitive: create / undo / list. Maintains an undo ledger. |
+| `memory-rollup` | Moves notes into topic folders: create / add / sweep / undo / list. Maintains an undo ledger. |
 | `memory-query` | Filter memories by topic, type, tag, status, owner, date range, or text. |
 | `memory-recall` | Query-triggered recall (v0.6.0): inject the descriptions of memories whose triggers match a query. Reads the recall index, a local cache it rebuilds when the memory files changed; fail-open-empty. |
 | `memory-lint` | Recall-readiness + token-cost quality analysis (v0.6.1). Collision-based recall scoring, always-set / description-length / body-length findings. Read-only; local-only by default, optional model-assisted suggestions behind explicit opt-in. |

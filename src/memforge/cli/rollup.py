@@ -5,17 +5,22 @@
 # Spec: 0.3.0
 #
 # Operations:
-#   create  --slug <name> --files A.md B.md ...   Move files into <slug>/
+#   create  --slug <name> A.md B.md ...            Move files into <slug>/
 #                                                  and generate <slug>/README.md
+#   add     --slug <name> A.md B.md ...            Move files into an existing
+#                                                  rollup folder
+#   sweep   [--min N] [--quiet-hours H]            Roll up root notes by their
+#                                                  first topic tag
 #   undo    --slug <name>                          Reverse the most recent
-#                                                  create operation for <slug>
+#                                                  operation on <slug>
 #   list                                           List rollup history entries
 #
-# Cross-reference rewriting: shells out to memory-link-rewriter rename for
-# each moved file so internal links update consistently.
+# Cross-reference rewriting: `create` on a 1.x folder shells out to
+# memory-link-rewriter. `add`, `sweep` and every 2.0 operation use
+# memforge.cli._rollup_moves, which plans, records and then applies.
 #
 # History ledger: .memforge-rollup-history/<timestamp>-<slug>.json records
-# each create operation, enabling --undo. Per-folder ledger; never deleted
+# each operation, enabling undo. Per-folder ledger; never deleted
 # (auto-commit hook commits it like any other file).
 
 from __future__ import annotations
@@ -25,10 +30,14 @@ import errno
 import fnmatch
 import json
 import os
+import posixpath
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
+import time
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -36,18 +45,45 @@ from typing import Optional
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program, refuse_inside
 from memforge.bundle_migrate import FolderFormatError
-from memforge.bundle_write import TwoOhWriteRefused, refuse_if_2_0
+from memforge.bundle_view import memory_view
+from memforge.bundle_write import holding, render_for_folder, writer_fm
+from memforge.cli import index_gen
 from memforge.cli._concurrency_audit import _is_valid_slug
+from memforge.cli._config import default_sensitivity_ceiling
+from memforge.cli._rollup_moves import (
+    HISTORY_DIRNAME,
+    SCHEMA,
+    UNSORTED,
+    MoveRefused,
+    append_pointers,
+    apply_plan,
+    build_plan,
+    check_record,
+    is_generated_index,
+    revert,
+    set_count,
+)
+from memforge.cli.index_gen import (
+    ACCESS_TIER_RANK,
+    MemoryFile,
+    _bullet,
+    extract_topic,
+    load_memory_file,
+)
 from memforge.discovery import (
     copy_file_inside,
     create_new_inside,
+    folder_form,
+    is_generated_name,
+    read_bytes_no_follow,
     read_text_no_follow,
     write_text_inside,
 )
+from memforge.frontmatter import parse as _parse_frontmatter
 from memforge.frontmatter import render as _render_frontmatter
 
-
-HISTORY_DIRNAME = ".memforge-rollup-history"
+SWEEP_MIN = 5
+SWEEP_QUIET_HOURS = 24.0
 
 
 def _has_control_char(s: str) -> bool:
@@ -272,7 +308,15 @@ def _rewriter_inside(rewriter: Optional[Path], folder: Path) -> bool:
     return False
 
 
-def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str], title: Optional[str], dry_run: bool) -> int:
+def cmd_create(
+    folder: Path,
+    slug: str,
+    files: list[Path],
+    topic: str | list[str] | None,
+    title: Optional[str],
+    dry_run: bool,
+    description: Optional[str] = None,
+) -> int:
     try:
         found = _entry(folder, follow=True)
     except OSError as exc:
@@ -282,8 +326,8 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
         sys.stderr.write(f"error: folder not found: {folder}\n")
         return 2
     try:
-        refuse_if_2_0(folder, "memory-rollup create")
-    except (TwoOhWriteRefused, FolderFormatError) as exc:
+        two_oh = folder_form(folder) == "2.0"
+    except FolderFormatError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     # --slug becomes both a directory name (folder / slug) and is interpolated
@@ -303,11 +347,15 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
     # secondary cleanliness check: it rejects C0/C1 control characters
     # (newlines, NUL, etc.) so a crafted value cannot smuggle a multi-line or
     # control-char scalar into the rendered block or the markdown body.
-    if topic is not None and _has_control_char(topic):
+    topics = [topic] if isinstance(topic, str) else list(dict.fromkeys(topic or []))
+    if any(_has_control_char(t) for t in topics):
         sys.stderr.write("error: --topic contains a control character\n")
         return 2
     if title is not None and _has_control_char(title):
         sys.stderr.write("error: --title contains a control character\n")
+        return 2
+    if description is not None and _has_control_char(description):
+        sys.stderr.write("error: --description contains a control character\n")
         return 2
     target_dir = folder / slug
     # Containment assert: even with a valid slug, confirm the target resolves
@@ -335,6 +383,9 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
         if p.name == "MEMORY.md":
             sys.stderr.write(f"error: refusing to move MEMORY.md\n")
             return 2
+        if two_oh and (p.name == "README.md" or is_generated_name(p.name)):
+            sys.stderr.write(f"error: refusing to move {visible(p.name)}\n")
+            return 2
         # Kept as named, never resolved: a committed link would otherwise put
         # the file it names, in or out of the store, in its place.
         if os.path.islink(p) or not os.path.isfile(p):
@@ -346,8 +397,17 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
         sys.stderr.write("error: no files specified\n")
         return 2
 
-    final_topic = topic or slug
-    final_title = title or f"{slug.replace('-', ' ').title()} rollup"
+    topics = topics or [slug]
+    final_topic = topics[0]
+    final_title = title or _default_title(slug)
+    if two_oh:
+        names = list(dict.fromkeys(f.name for f in abs_files))
+        return _run_moves(
+            folder,
+            "create",
+            lambda: _plan_create(folder, slug, names, topics, final_title, description),
+            dry_run,
+        )
     file_list_md = "\n".join(f"- `{f.name}`" for f in abs_files)
     ymd = today_ymd()
     # Build frontmatter as a dict; render() (PyYAML safe_dump) quotes/escapes
@@ -355,12 +415,12 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
     # so the generated block is always well-formed (closes adv-02).
     readme_frontmatter = {
         "name": final_title,
-        "description": f"Rollup of {len(abs_files)} memories on topic '{final_topic}'.",
+        "description": description or f"Rollup of {len(abs_files)} memories on topic '{final_topic}'.",
         "type": "project",
         "sensitivity": "internal",
         "uid": f"mem-{ymd}-rollup-{slug}",
         "tier": "index",
-        "tags": [f"topic:{final_topic}"],
+        "tags": [f"topic:{t}" for t in topics],
         "owner": "operator",
         "created": ymd,
         "updated": ymd,
@@ -464,6 +524,375 @@ def cmd_create(folder: Path, slug: str, files: list[Path], topic: Optional[str],
     return 0
 
 
+def _default_title(slug: str) -> str:
+    return f"{slug.replace('-', ' ').title()} rollup"
+
+
+def _view(folder: Path, rel: str):
+    fm, _ = _parse_frontmatter(read_text_no_follow(folder / rel, root=folder))
+    return memory_view(fm)
+
+
+def _label(view) -> str:
+    """The sensitivity label; one that cannot be read ranks highest."""
+    label = str(view.fm.get("sensitivity") or "internal").strip().lower()
+    return "privileged" if view.unreadable or label not in ACCESS_TIER_RANK else label
+
+
+def _above_ceiling(label: str) -> bool:
+    return ACCESS_TIER_RANK[label] > ACCESS_TIER_RANK["internal"]
+
+
+def _sensitivity(folder: Path, rel: str) -> str:
+    """The memory's sensitivity label; an unreadable or unknown one refuses."""
+    view = _view(folder, rel)
+    label = str(view.fm.get("sensitivity") or "internal").strip().lower()
+    if view.unreadable or label not in ACCESS_TIER_RANK:
+        raise MoveRefused(f"cannot read the sensitivity of {visible(rel)}; nothing changed")
+    return label
+
+
+def _highest(labels: list[str]) -> str:
+    return max(labels, key=ACCESS_TIER_RANK.__getitem__)
+
+
+def _open_access(labels: list[str]) -> bool:
+    return all(label in ("public", "internal") for label in labels)
+
+
+def _refuse_hiding(folder: Path, readme_label: str, members: list[str]) -> None:
+    """Refuse a README above the index ceiling over a note that is not: the
+    README is that note's only way into MEMORY.md."""
+    ceiling = default_sensitivity_ceiling(folder, "index")
+    if ceiling is None or ACCESS_TIER_RANK[readme_label] <= ACCESS_TIER_RANK[ceiling]:
+        return
+    listed = [m for m in members if ACCESS_TIER_RANK[_sensitivity(folder, m)] <= ACCESS_TIER_RANK[ceiling]]
+    if listed:
+        raise MoveRefused(
+            f"the README would rank above the index ceiling, and {len(listed)} note(s) at or "
+            "below it would drop out of MEMORY.md; keep restricted notes in their own folder. "
+            "Nothing changed"
+        )
+
+
+def _refresh_index(folder: Path) -> int:
+    """Regenerate a generated MEMORY.md so it does not point at moved files. A
+    hand-kept one is left alone. Returns 1 when the index may now be stale."""
+    try:
+        text = read_text_no_follow(folder / "MEMORY.md", root=folder)
+    except FileNotFoundError:
+        text = ""
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write(f"error: the files moved, but MEMORY.md cannot be read: {visible(exc)}\n")
+        return 1
+    if not is_generated_index(text):
+        print("  Next: run memory-index-gen --write to refresh MEMORY.md")
+        return 0
+    if index_gen.process(folder, "write") != 0:
+        sys.stderr.write("error: the files moved, but memory-index-gen reported a problem; see above\n")
+        return 1
+    return 0
+
+
+def _pointer(folder: Path, rel: str) -> str:
+    """The README line for the note at ``rel``. A note with a narrower access
+    label gets a bare link, so its title and hook are not copied out of it."""
+    name = posixpath.basename(rel)
+    mf = load_memory_file(folder / rel, folder)
+    if mf is None or mf.refusal or not _open_access(mf.access_labels):
+        mf = MemoryFile(path=folder / rel, rel_path=name, name=Path(name).stem, description="")
+    return _bullet(replace(mf, rel_path=name))
+
+
+def _new_readme(
+    folder: Path,
+    slug: str,
+    names: list[str],
+    topics: list[str],
+    title: str,
+    description: Optional[str] = None,
+) -> str:
+    ymd = today_ymd()
+    fm = {
+        "name": title,
+        "description": description or f"Rollup of {len(names)} memories on topic '{topics[0]}'.",
+        # A list of pointers: audit asks a `project` memory for Why and How lines.
+        "type": "reference",
+        "sensitivity": _highest(["internal", *(_sensitivity(folder, n) for n in names)]),
+        "uid": f"mem-{ymd}-rollup-{slug}",
+        "tier": "index",
+        "tags": [f"topic:{t}" for t in topics],
+        "owner": "operator",
+        "created": ymd,
+        "updated": ymd,
+        "last_reviewed": ymd,
+        "status": "active",
+        "pinned": False,
+    }
+    _refuse_hiding(folder, fm["sensitivity"], names)
+    pointers = "\n".join(_pointer(folder, n) for n in names)
+    body = (
+        f"# {title}\n\nDetail notes on {', '.join(topics)}. Open a linked file when it applies; "
+        f"add new notes on these topics to this folder.\n\n{UNSORTED}\n\n{pointers}\n"
+    )
+    return render_for_folder(folder, fm, body, write_date=ymd, committed_fm=None)
+
+
+def _grown_readme(
+    folder: Path, slug: str, names: list[str], description: Optional[str] = None
+) -> tuple[str, list[str]]:
+    """The rollup README with a pointer per note in ``names`` appended, and
+    those lines. Its sensitivity is raised to cover them, never lowered."""
+    rel = f"{slug}/README.md"
+    text = read_bytes_no_follow(folder / rel, root=folder).decode("utf-8")
+    current = _sensitivity(folder, rel)
+    needed = _highest([current, *(_sensitivity(folder, n) for n in names)])
+    if needed != current or description is not None:
+        fm, body = _parse_frontmatter(text)
+        fm = {**writer_fm(fm), "sensitivity": needed}
+        if description is not None:
+            fm["description"] = description
+        text = render_for_folder(
+            folder, fm, body, original=text, path=folder / rel, write_date=today_ymd()
+        )
+    pointers = [_pointer(folder, n) for n in names]
+    siblings = [
+        f"{slug}/{p.name}" for p in (folder / slug).glob("*.md")
+        if p.name != "README.md" and not is_generated_name(p.name)
+    ]
+    _refuse_hiding(folder, needed, [*names, *siblings])
+    return set_count(append_pointers(text, pointers), len(names) + len(siblings)), pointers
+
+
+def _plan_create(
+    folder: Path,
+    slug: str,
+    names: list[str],
+    topics: list[str],
+    title: str,
+    description: Optional[str],
+):
+    return build_plan(
+        folder,
+        "create",
+        {n: f"{slug}/{n}" for n in names},
+        new_readmes={slug: _new_readme(folder, slug, names, topics, title, description)},
+        appended={},
+    )
+
+
+def _history_usable(folder: Path) -> bool:
+    history_dir = folder / HISTORY_DIRNAME
+    present = _history_present(history_dir)
+    if present is None:
+        return False
+    return not present or _history_takes_a_record(folder, history_dir)
+
+
+def _run_moves(folder: Path, operation: str, planner, dry_run: bool) -> int:
+    """Plan and apply under the folder's write lock."""
+    try:
+        with holding(folder):
+            plan = planner()
+            if plan is None:
+                return 0
+            print(f"=== rollup {operation}: {', '.join(plan.slugs)} ({len(plan.moves)} files) ===")
+            for old, new in plan.moves.items():
+                print(f"    move: {visible(old)} -> {visible(new)}")
+            rewritten = sum(1 for rel in plan.texts if rel not in plan.moves)
+            print(f"  files rewritten outside the move: {rewritten}")
+            for readme in plan.readmes:
+                text = plan.texts[readme["path"]]
+                if _above_ceiling(_label(memory_view(_parse_frontmatter(text)[0]))):
+                    sys.stderr.write(
+                        f"warning: {visible(readme['path'])} is above the index ceiling, so "
+                        "MEMORY.md will not list it\n"
+                    )
+            if dry_run:
+                print("\n[dry-run] no changes written")
+                return 0
+            if not _history_usable(folder):
+                return 2
+            record_path = apply_plan(plan)
+    except (MoveRefused, FolderFormatError, OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {visible(exc)}\n")
+        return 2
+    print(f"\n  WROTE history record at {record_path}")
+    rc = _refresh_index(folder)
+    print(f"  Undo: memory-rollup --path {shlex.quote(str(folder))} undo --slug {plan.slugs[0]}")
+    return rc
+
+
+def _root_note(folder: Path, f: Path) -> str:
+    """The name of a movable note given on the command line, or refuse."""
+    p = f if f.is_absolute() else folder / f
+    if p.parent != folder:
+        raise MoveRefused(f"file not in folder root (rollup moves only top-level files): {p}")
+    if os.path.islink(p) or not os.path.isfile(p):
+        raise MoveRefused(f"refusing to move a symlink or a non-file: {p}")
+    if p.name in ("MEMORY.md", "README.md") or p.suffix != ".md" or (
+        folder_form(folder) == "2.0" and is_generated_name(p.name)
+    ):
+        raise MoveRefused(f"refusing to move {p.name}")
+    return p.name
+
+
+def _rollup_readme(folder: Path, slug: str) -> bool:
+    """Whether ``slug`` is a real folder with a regular README.md."""
+    target = folder / slug
+    readme = target / "README.md"
+    return (
+        os.path.isdir(target) and not os.path.islink(target)
+        and os.path.isfile(readme) and not os.path.islink(readme)
+    )
+
+
+def cmd_add(
+    folder: Path, slug: str, files: list[Path], dry_run: bool, description: Optional[str] = None
+) -> int:
+    if not _is_valid_slug(slug):
+        sys.stderr.write(f"error: slug '{visible(slug)}' fails the slug pipeline\n")
+        return 2
+    if description is not None and _has_control_char(description):
+        sys.stderr.write("error: --description contains a control character\n")
+        return 2
+
+    def planner():
+        if not _rollup_readme(folder, slug):
+            raise MoveRefused(f"no rollup folder with a README.md: {folder / slug}")
+        names = list(dict.fromkeys(_root_note(folder, f) for f in files))
+        return build_plan(
+            folder,
+            "add",
+            {n: f"{slug}/{n}" for n in names},
+            new_readmes={},
+            appended={slug: _grown_readme(folder, slug, names, description)},
+        )
+
+    return _run_moves(folder, "add", planner, dry_run)
+
+
+def _rollup_folders(folder: Path) -> dict[str, list[str]]:
+    """Topic -> the rollup folders whose README carries its tag."""
+    holders: dict[str, list[str]] = {}
+    for sub in sorted(folder.iterdir()):
+        if sub.name.startswith(".") or not _is_valid_slug(sub.name) or not _rollup_readme(folder, sub.name):
+            continue
+        mf = load_memory_file(sub / "README.md", folder)
+        if mf is None or mf.refusal or not mf.is_index:
+            continue
+        for tag in mf.raw_frontmatter.get("tags") or []:
+            topic = extract_topic([tag])
+            if topic:
+                holders.setdefault(topic, []).append(sub.name)
+    return holders
+
+
+def _sweep_reason(folder: Path, path: Path, newest: float) -> tuple[Optional[str], Optional[str]]:
+    """(topic, None) for a note sweep may move, (None, reason) for one it must
+    leave, (None, None) for a file that is not a root index note. The reason
+    "restricted" comes before every other, so such a note is never named."""
+    if os.path.islink(path):
+        return None, "a symlink"
+    try:
+        view = _view(folder, path.name)
+    except (OSError, ValueError):
+        return None, "cannot be read"
+    if view.unreadable or _above_ceiling(_label(view)):
+        return None, "restricted"
+    mf = load_memory_file(path, folder)
+    if mf is None:
+        return None, "no readable frontmatter"
+    if not _open_access(mf.access_labels):
+        return None, "restricted"
+    if mf.refusal:
+        return None, "cannot be read"
+    if not mf.is_index:
+        return None, None
+    if mf.pinned:
+        return None, "pinned"
+    topic = extract_topic(mf.raw_frontmatter.get("tags") or [])
+    if not topic:
+        return None, "no topic tag"
+    if not _is_valid_slug(topic):
+        return None, "topic is not a usable folder name"
+    if os.stat(path).st_mtime > newest:
+        return None, "modified recently"
+    return topic, None
+
+
+def _plan_sweep(folder: Path, minimum: int, quiet_hours: float):
+    two_oh = folder_form(folder) == "2.0"
+    newest = time.time() - quiet_hours * 3600
+    by_topic: dict[str, list[str]] = {}
+    skipped: list[tuple[str, str]] = []
+    restricted = 0
+    for path in sorted(folder.glob("*.md")):
+        if path.name in ("MEMORY.md", "README.md") or (two_oh and is_generated_name(path.name)):
+            continue
+        topic, reason = _sweep_reason(folder, path, newest)
+        if reason == "restricted":
+            restricted += 1
+        elif reason:
+            skipped.append((path.name, reason))
+        elif topic:
+            by_topic.setdefault(topic, []).append(path.name)
+
+    holders = _rollup_folders(folder)
+    into: dict[str, list[str]] = {}  # existing rollup -> notes
+    fresh: dict[str, list[str]] = {}  # folder to create -> notes
+    for topic, names in sorted(by_topic.items()):
+        held = holders.get(topic, [])
+        if len(held) > 1 and topic not in held:
+            skipped += [(n, f"several rollups carry topic {topic}") for n in names]
+            continue
+        if held:
+            slug = topic if topic in held else held[0]
+            if _above_ceiling(_label(_view(folder, f"{slug}/README.md"))):
+                skipped += [(n, f"rollup {slug} is above the index ceiling") for n in names]
+                continue
+        else:
+            slug = topic
+            if os.path.lexists(folder / slug):
+                skipped += [(n, f"{slug} exists and is not a rollup for this topic") for n in names]
+                continue
+            if len(names) < minimum:
+                continue
+        taken = [n for n in names if os.path.lexists(folder / slug / n)]
+        skipped += [(n, f"name already in {slug}/") for n in taken]
+        names = [n for n in names if n not in taken]
+        if names:
+            (into if held else fresh).setdefault(slug, []).extend(names)
+
+    for name, reason in skipped:
+        print(f"  skip: {visible(name)} ({visible(reason)})")
+    if restricted:
+        print(f"  skip: {restricted} restricted note(s) stay in the root")
+    if not into and not fresh:
+        print("sweep: nothing to move")
+        return None
+    return build_plan(
+        folder,
+        "sweep",
+        {n: f"{slug}/{n}" for group in (into, fresh) for slug, names in group.items() for n in names},
+        new_readmes={
+            slug: _new_readme(folder, slug, names, [slug], _default_title(slug))
+            for slug, names in fresh.items()
+        },
+        appended={slug: _grown_readme(folder, slug, names) for slug, names in into.items()},
+    )
+
+
+def cmd_sweep(folder: Path, minimum: int, quiet_hours: float, dry_run: bool) -> int:
+    if minimum < 1 or not quiet_hours >= 0:
+        sys.stderr.write("error: --min must be at least 1 and --quiet-hours at least 0\n")
+        return 2
+    if not os.path.isdir(folder):
+        sys.stderr.write(f"error: folder not found: {folder}\n")
+        return 2
+    return _run_moves(folder, "sweep", lambda: _plan_sweep(folder, minimum, quiet_hours), dry_run)
+
+
 def _move_inside(folder: Path, src: Path, dst: Path) -> None:
     """Move ``src`` to ``dst``, both in ``folder``, without the link rewrite:
     copied as :func:`memforge.discovery.copy_file_inside` copies (never
@@ -506,12 +935,12 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
         sys.stderr.write(f"error: no rollup history at {history_dir}\n")
         return 2
     try:
-        refuse_if_2_0(folder, "memory-rollup undo")
-    except (TwoOhWriteRefused, FolderFormatError) as exc:
+        two_oh = folder_form(folder) == "2.0"
+    except FolderFormatError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
     try:
-        matches = _history_by_age(history_dir, f"*-{slug}.json", newest_first=True)
+        matches = _records_for(folder, history_dir, slug)
     except OSError as exc:
         sys.stderr.write(f"error: cannot read rollup history at {history_dir}: {exc}\n")
         return 2
@@ -529,6 +958,8 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
     if not isinstance(record, dict):
         sys.stderr.write(f"error: history record {record_path} is not a JSON object\n")
         return 2
+    if record.get("schema") == SCHEMA:
+        return _undo_record(folder, record_path, record, dry_run)
     if record.get("operation") != "create":
         sys.stderr.write(f"error: history record at {record_path} is not a 'create' op\n")
         return 2
@@ -578,6 +1009,18 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
         if os.path.islink(src):
             sys.stderr.write(f"error: refusing undo: {src} is a symlink, nothing changed\n")
             return 2
+
+    if two_oh:
+        # A record written before the folder moved to 2.0.
+        planned = {
+            "timestamp": now_ts(),
+            "slugs": [slug],
+            "moved": [{"from": dst.name, "to": f"{slug}/{src.name}"} for src, dst in pairs],
+            "edits": {},
+            "readmes": [{"path": f"{slug}/README.md", "created": True}],
+            "made_dirs": [slug],
+        }
+        return _undo_record(folder, record_path, {**record, **planned}, dry_run)
 
     print(f"=== rollup undo: slug='{slug}' ({len(pairs)} files) ===")
     print(f"  history record: {record_path}")
@@ -644,6 +1087,52 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
     return 0
 
 
+def _records_for(folder: Path, history_dir: Path, slug: str) -> list[Path]:
+    """Records that touched ``slug``, newest first. One that cannot be parsed
+    is kept when its name says it is for ``slug``, so the caller reports it."""
+    out = []
+    for path in _history_by_age(history_dir, "*.json", newest_first=True):
+        if path.name.endswith(".undone.json"):
+            continue
+        named = path.name.endswith(f"-{slug}.json")
+        try:
+            data = json.loads(read_text_no_follow(path, root=folder))
+            if data.get("schema") == SCHEMA:
+                touched = slug in data["slugs"]
+            else:
+                touched = named and data.get("slug", slug) == slug
+        except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+            touched = named
+        if touched:
+            out.append(path)
+    return out
+
+
+def _undo_record(folder: Path, record_path: Path, record: dict, dry_run: bool) -> int:
+    try:
+        with holding(folder):
+            check_record(folder, record, _is_valid_slug)
+            print(f"=== rollup undo: {', '.join(record['slugs'])} ({len(record['moved'])} files) ===")
+            print(f"  history record: {record_path}")
+            for move in record["moved"]:
+                print(f"    move-back: {visible(move['to'])} -> {visible(move['from'])}")
+            if dry_run:
+                print("\n[dry-run] no changes written")
+                return 0
+            notes = revert(folder, record)
+            undone = record_path.parent / f"{record_path.stem}.undone.json"
+            record = {**record, "operation": "undone", "undone_at": now_ts()}
+            write_text_inside(folder, undone, json.dumps(record, indent=1) + "\n")
+            record_path.unlink()
+    except (MoveRefused, OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {visible(exc)}\n")
+        return 2
+    for note in notes:
+        print(f"  note: {visible(note)}")
+    print(f"\n  UNDONE; history record renamed to {undone.name}")
+    return _refresh_index(folder)
+
+
 def _history_by_age(history_dir: Path, pattern: str, newest_first: bool = False) -> list[Path]:
     """History records matching ``pattern``, ordered by modification time.
     Raises OSError when a record cannot be checked: without every record's age
@@ -702,12 +1191,27 @@ def main() -> int:
 
     c_create = sub.add_parser("create", help="Create a new rollup")
     c_create.add_argument("--slug", required=True)
-    c_create.add_argument("--topic", default=None, help="Topic tag value (defaults to slug)")
+    c_create.add_argument("--topic", action="append", default=None,
+                          help="Topic tag value, repeatable (defaults to slug)")
+    c_create.add_argument("--description", default=None, help="README description")
     c_create.add_argument("--title", default=None)
     c_create.add_argument("--dry-run", action="store_true")
     c_create.add_argument("files", nargs="+", help="Files to move (relative to --path)")
 
-    c_undo = sub.add_parser("undo", help="Undo most recent rollup matching slug")
+    c_add = sub.add_parser("add", help="Move notes into an existing rollup folder")
+    c_add.add_argument("--slug", required=True)
+    c_add.add_argument("--description", default=None, help="Replace the README description")
+    c_add.add_argument("--dry-run", action="store_true")
+    c_add.add_argument("files", nargs="+", help="Files to move (relative to --path)")
+
+    c_sweep = sub.add_parser("sweep", help="Roll up root notes by their first topic tag")
+    c_sweep.add_argument("--min", type=int, default=SWEEP_MIN, dest="minimum",
+                         help="Notes a topic needs before a new folder is made (default 5)")
+    c_sweep.add_argument("--quiet-hours", type=float, default=SWEEP_QUIET_HOURS,
+                         help="Leave notes modified this recently (default 24)")
+    c_sweep.add_argument("--dry-run", action="store_true")
+
+    c_undo = sub.add_parser("undo", help="Undo most recent operation on a rollup")
     c_undo.add_argument("--slug", required=True)
     c_undo.add_argument("--dry-run", action="store_true")
 
@@ -725,7 +1229,15 @@ def main() -> int:
 
     if args.op == "create":
         files = [Path(f) for f in args.files]
-        return cmd_create(folder, args.slug, files, args.topic, args.title, args.dry_run)
+        return cmd_create(
+            folder, args.slug, files, args.topic, args.title, args.dry_run, args.description
+        )
+    if args.op == "add":
+        return cmd_add(
+            folder, args.slug, [Path(f) for f in args.files], args.dry_run, args.description
+        )
+    if args.op == "sweep":
+        return cmd_sweep(folder, args.minimum, args.quiet_hours, args.dry_run)
     if args.op == "undo":
         return cmd_undo(folder, args.slug, args.dry_run)
     if args.op == "list":

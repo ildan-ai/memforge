@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The version number tracked here is the **package / tooling** version. The on-disk **spec version** (used in memory frontmatter and folder-index files) is tracked separately at `spec/VERSION` and follows its own SemVer track. A package release MAY include a spec bump; a spec bump MAY ship in a patch release.
 
+## [Unreleased]
+
+### Added
+
+- `memory-rollup add --slug S FILE...` moves root notes into an existing rollup folder, rewrites links and appends a pointer per note under `### Unsorted` in its README.
+- `memory-rollup sweep [--min N] [--quiet-hours H] [--dry-run]` rolls up root index notes by their first topic tag: into the rollup folder whose README carries the tag, or into a new one when N or more notes (default 5) share it. It leaves pinned notes, notes without a topic, recently modified notes (default 24 hours), name collisions and restricted notes, naming all but the restricted ones, which it only counts.
+- `create` and `add` take `--description`; `create` takes `--topic` more than once.
+- `memory-index-gen` warns on stderr when `MEMORY.md` is over 180 lines and prints the sweep command. The exit code is unchanged.
+
+### Changed
+
+- `memory-rollup create` and `undo` work on a 2.0 store. They refused it before.
+- `MEMORY.md` is shorter: no blank line under a section heading, and topics with one pointer each share an `## Other topics` section. **`memory-index-gen --check` reports drift on an existing index until it is regenerated once.** The folder format and the spec are unchanged.
+- A note moved by `add`, `sweep` or `create` on 2.0 becomes `tier: detail`, so only the folder's README is listed.
+
 ## [3.0.0] - 2026-12-17
 
 **Major release, read before you upgrade. Package 3.0.0 / spec 3.0.0; the folder format is unchanged. `memory-audit` judges every commit, not the last 30 days, and a store with an old violation needs one line in its waiver file (see `docs/audit-every-commit.md`). Everyone who writes or checks a shared store upgrades at the same time (see `docs/upgrading-to-3.0.md`).**

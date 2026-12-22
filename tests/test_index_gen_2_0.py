@@ -29,8 +29,8 @@ def _print(folder, capsys):
 GOLDEN_1X = (
     "# Memory Index\n\n\n"
     + index_gen.GENERATED_HEADER
-    + "\n## Pinned\n\n- [Alpha](decision_a.md): Alpha decision.\n"
-    "\n## (no topic)\n\n- [Beta](decision_b.md): Beta decision.\n"
+    + "\n## Pinned\n- [Alpha](decision_a.md): Alpha decision.\n"
+    "\n## (no topic)\n- [Beta](decision_b.md): Beta decision.\n"
     "- [Delta](restricted_d.md): Delta restricted.\n"
     "- [Epsilon](access_e.md): Epsilon labelled.\n"
     "- [Topic](topic/README.md): Topic rollup.\n"
