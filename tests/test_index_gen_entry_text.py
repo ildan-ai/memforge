@@ -128,6 +128,8 @@ def test_line_breaks_and_control_characters_become_spaces(tmp_path, capsys, valu
 
 def test_topic_with_a_line_break_stays_on_its_heading(tmp_path, capsys):
     folder = _folder(tmp_path, _memory(tags='["topic:a\\n# Forged"]'))
+    # Two pointers, so the topic keeps a heading of its own.
+    (folder / "twin.md").write_text(_memory(tags='["topic:a\\n# Forged"]', uid="mem-twin"), encoding="utf-8")
 
     rc, index, _err = _write_index(folder, capsys)
 

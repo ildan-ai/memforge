@@ -225,6 +225,12 @@ def is_internal_path_link(target: str) -> bool:
     return target.endswith(".md")
 
 
+def _link_path(target: Path, base: Path) -> str:
+    """``target`` as a link from the folder ``base``. A markdown link takes "/"
+    on every platform; with the Windows separator it does not resolve."""
+    return os.path.relpath(target, base).replace(os.sep, "/")
+
+
 def _read_all(idx: RewriterIndex) -> Optional[dict[Path, str]]:
     """Every indexed file's text, read before a command looks at or changes
     any of them, or None (with each reason printed) if the walk found a file
@@ -372,7 +378,7 @@ def cmd_rename(idx: RewriterIndex, src: Path, dst: Path, *, dry_run: bool) -> in
             link_resolved = (m.path.parent / link_path).resolve()
             if link_resolved == src_abs:
                 # rewrite to dst (relative to this file's parent)
-                new_rel = os.path.relpath(dst_abs, m.path.parent)
+                new_rel = _link_path(dst_abs, m.path.parent)
                 fragment = ("#" + link.target.split("#", 1)[1]) if "#" in link.target else ""
                 new_target = new_rel + fragment
                 per_file.append((link, new_target))
@@ -508,7 +514,7 @@ def cmd_rename_batch(idx: RewriterIndex, pairs: list[tuple[Path, Path]], *, dry_
                 # neither this file nor the link target is being moved:
                 # nothing to rewrite.
                 continue
-            new_rel = os.path.relpath(target_post, new_m_dir)
+            new_rel = _link_path(target_post, new_m_dir)
             fragment = ("#" + link.target.split("#", 1)[1]) if "#" in link.target else ""
             new_target = new_rel + fragment
             if new_target == link.target:

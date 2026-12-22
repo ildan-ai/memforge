@@ -81,7 +81,7 @@ Use 2.0 or the 1.0.x release to audit a store after a revert. Plain 1.0.0 doesn'
 
 ## Tools that don't write a 2.0 store yet
 
-`memory-promote`, `memory-rollup`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store with a message and change nothing. Run them before the store migrates, or run `memforge migrate --revert` first.
+`memory-promote`, `memory-frontmatter-backfill --apply`, `memory-link-rewriter upgrade` and `memory-audit --add-defaults` refuse a 2.0 store with a message and change nothing. Run them before the store migrates, or run `memforge migrate --revert` first.
 
 ## Plain 1.0.0 on a 2.0 store
 
