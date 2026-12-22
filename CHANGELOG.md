@@ -21,6 +21,10 @@ The version number tracked here is the **package / tooling** version. The on-dis
 - `MEMORY.md` is shorter: no blank line under a section heading, and topics with one pointer each share an `## Other topics` section. **`memory-index-gen --check` reports drift on an existing index until it is regenerated once.** The folder format and the spec are unchanged.
 - A note moved by `add`, `sweep` or `create` on 2.0 becomes `tier: detail`, so only the folder's README is listed.
 
+### Fixed
+
+- On Windows, `memory-link-rewriter rename` and `rename-batch`, and `memory-rollup create` on a 1.x store, could write a link with a backslash, which does not resolve. They now write `/`.
+
 ## [3.0.0] - 2026-12-17
 
 **Major release, read before you upgrade. Package 3.0.0 / spec 3.0.0; the folder format is unchanged. `memory-audit` judges every commit, not the last 30 days, and a store with an old violation needs one line in its waiver file (see `docs/audit-every-commit.md`). Everyone who writes or checks a shared store upgrades at the same time (see `docs/upgrading-to-3.0.md`).**

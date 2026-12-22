@@ -127,3 +127,10 @@ def test_invalid_config_warns_and_still_indexes(tmp_path, capsys):
     assert len(idx.memories) == 7
     assert "reading" in err
     assert "as 1.x" in err
+
+def test_rename_writes_a_link_with_forward_slashes(tmp_path):
+    (tmp_path / "a.md").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("[a](a.md)\n", encoding="utf-8")
+    idx = link_rewriter.index_folder(tmp_path)
+    assert link_rewriter.cmd_rename(idx, tmp_path / "a.md", tmp_path / "tools" / "a.md", dry_run=False) == 0
+    assert (tmp_path / "b.md").read_text(encoding="utf-8") == "[a](tools/a.md)\n"

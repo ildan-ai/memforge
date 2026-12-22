@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from memforge import frontmatter
@@ -22,7 +23,7 @@ def test_over_the_cap_still_writes_and_says_how_to_shrink(tmp_path, capsys):
     assert len((tmp_path / "MEMORY.md").read_text().splitlines()) > 180
     err = capsys.readouterr().err
     assert "over the 180-line cap" in err and "big (185)" in err
-    assert f"memory-rollup --path {tmp_path} sweep" in err
+    assert f"memory-rollup --path {shlex.quote(str(tmp_path))} sweep" in err
 
 
 def test_under_the_cap_says_nothing(tmp_path, capsys):
