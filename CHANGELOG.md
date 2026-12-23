@@ -8,22 +8,48 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-23
+
+**Minor release. Package 3.1.0 / spec 3.1.0; the folder format is unchanged and no migration runs. One audit rule is looser (see Changed). Everyone who writes or checks a shared store upgrades together: a 3.0.0 `memory-audit` does not honor the new waiver listing, and 3.0.0 `memory-index-gen --check` reports drift on a `MEMORY.md` that 3.1.0 wrote.**
+
 ### Added
 
 - `memory-rollup add --slug S FILE...` moves root notes into an existing rollup folder, rewrites links and appends a pointer per note under `### Unsorted` in its README.
 - `memory-rollup sweep [--min N] [--quiet-hours H] [--dry-run]` rolls up root index notes by their first topic tag: into the rollup folder whose README carries the tag, or into a new one when N or more notes (default 5) share it. It leaves pinned notes, notes without a topic, recently modified notes (default 24 hours), name collisions and restricted notes, naming all but the restricted ones, which it only counts.
 - `create` and `add` take `--description`; `create` takes `--topic` more than once.
 - `memory-index-gen` warns on stderr when `MEMORY.md` is over 180 lines and prints the sweep command. The exit code is unchanged.
+- The quickstart covers the rollup commands.
 
 ### Changed
 
+- **A rule is looser.** A commit that changed `.memforge/audit-waivers.yaml` under a subject other than `memforge: waiver`, or together with other files, is a `waiver edit` BLOCKER. 3.0.0 let nothing accept it, and history cannot be edited without a force-push, so such a store could not pass `memory-audit --strict`. 3.1.0 accepts it when `waived_commits`, in the waiver file committed at HEAD, lists that commit's full id (40 hexadecimal characters, or 64, in lower case). Every audit names each accepted commit in a WARN. A short id and `waived_through` do not accept it, and every other finding on that commit is still reported. What this gives up: someone who can write to a store can clear their own waiver edit with a second, visible `memforge: waiver` commit. Require review of the waiver file where you have untrusted writers.
 - `memory-rollup create` and `undo` work on a 2.0 store. They refused it before.
-- `MEMORY.md` is shorter: no blank line under a section heading, and topics with one pointer each share an `## Other topics` section. **`memory-index-gen --check` reports drift on an existing index until it is regenerated once.** The folder format and the spec are unchanged.
+- `MEMORY.md` is shorter: no blank line under a section heading, and topics with one pointer each share an `## Other topics` section. **`memory-index-gen --check` reports drift on an existing index until it is regenerated once.**
 - A note moved by `add`, `sweep` or `create` on 2.0 becomes `tier: detail`, so only the folder's README is listed.
+- A README that `memory-rollup` creates is marked `do_not_inject`, so recall does not return it; the index still lists it. A README that already exists is not changed.
+- `memory-rollup undo` prints each file it will rewrite or remove, in a dry run and before a real one, and keeps a copy of each in `.memforge-rollup-history/` (a record from `create` on a 1.x store copies the `README.md` only). The generated `MEMORY.md` and `index.md` files are rebuilt, as by `memory-index-gen`, and not copied. The copies are not removed for you. It refuses a record that claims a new `README.md` for a folder no note moved into: a hand-written record could make `undo` delete a note.
 
 ### Fixed
 
-- On Windows, `memory-link-rewriter rename` and `rename-batch`, and `memory-rollup create` on a 1.x store, could write a link with a backslash, which does not resolve. They now write `/`.
+- On Windows, `memory-link-rewriter rename` and `rename-batch`, and `memory-rollup create` on a 1.x store, could write a link with a backslash, which does not resolve. They now write `/`. A link an older version already wrote that way is not repaired.
+- **Data loss.** On a file system that ignores case (the macOS and Windows default), `memory-rollup create` on a 1.x store could write the new folder's `README.md` over a note named `readme.md` (in any case) that it had just moved, and exit 0. 3.0.0 does this. No rollup command moves such a note now: `create` and `add` refuse it and `sweep` leaves it. `add` and `sweep` also require a rollup folder's `README.md` to be spelled that way. A note lost this way is only in git history, if it was committed.
+
+- `memory-rollup sweep --quiet-hours 0` could skip a note whose timestamp was a few milliseconds ahead of the clock, seen on Windows. 0 now means no waiting period.
+
+### Spec compatibility
+
+Minor by the spec's bump rule: every store that was well-formed under 3.0.0 is well-formed under 3.1.0, and no store needs a config edit. It is not compatible the other way. Spec 3.1.0, package 3.1.0. The spec loosens one gate (§"Audit waivers" rule 5) and adds integrity invariant 32. A 3.0.0 reader still fails a store that relies on the new acceptance. `spec/VERSION` is 3.1.0. The spec's versioning section, which still named 2.0.0 as current, now records 3.0.0 and 3.1.0.
+
+### Pre-ship review
+
+Each code fix made in this review was seen failing on the code it fixes and passing after the fix.
+
+- The spec change: an architecture review and a critic from two different model families. The code: a threat-model review from a third family and a code review. Three rounds.
+- The last change to `memory-rollup` before this release (31 lines added, 7 removed) had been merged without a reviewer. The code and threat-model reviews judged those lines here and raised three points. A nested `MEMORY.md` is skipped, as it was before those lines. A suspected line-ending mismatch does not occur, because the file is read with universal newlines. A hand-kept `MEMORY.md` that quotes all three lines of the generated header would be treated as generated; this is not changed.
+- Fixed from the review: a note named `readme.md` could be overwritten (see Fixed); `add` and `sweep` could move a note into a folder whose `README.md` is spelled another way, where nothing listed it; a replaced file could take a link's permission bits. A later round reviewed that fix.
+- A reading after the third round showed that a hand-written history record could make `undo` delete a README nobody had committed. `undo` now lists and copies what it changes and refuses that record. One more round, three model families, reviewed this and the `--quiet-hours 0` fix.
+- Not changed, and listed in `spec/known-limitations.md`: what a hand-edited rollup history record can do inside a store, the label of the `README.md` that `create` writes on a 1.x store, and links in a nested `MEMORY.md`.
+- Full test suite on macOS with Python 3.12: 5499 passed, 99 skipped, 2 xpassed.
 
 ## [3.0.0] - 2026-12-17
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -21,7 +22,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from memforge._terminal import visible
 from memforge.cli.index_gen import GENERATED_HEADER
@@ -234,6 +235,10 @@ def build_plan(
     frontmatter and body with the pointers added, the pointer lines)."""
     slugs = sorted({*new_readmes, *appended})
     plan = Plan(folder=folder, operation=operation, slugs=slugs, moves=dict(moves))
+    # Where names ignore case, the folder's README.md would be written over it.
+    taken = next((old for old in moves if posixpath.basename(old).casefold() == "readme.md"), None)
+    if taken is not None:
+        raise MoveRefused(f"refusing to move {visible(taken)}: a rollup folder uses that name")
     files = _link_files(folder)
     missing = [old for old in moves if old not in files]
     if missing:
@@ -273,9 +278,11 @@ def build_plan(
 def replace_bytes(folder: Path, path: Path, data: bytes) -> None:
     """Write ``path`` whole or not at all, keeping the mode of a file it replaces."""
     try:
-        mode: Optional[int] = stat.S_IMODE(os.lstat(path).st_mode)
+        found = os.lstat(path)
     except FileNotFoundError:
-        mode = None
+        found = None
+    # A link's own mode bits can be 0777; only a file's mode is carried over.
+    mode = stat.S_IMODE(found.st_mode) if found and stat.S_ISREG(found.st_mode) else None
     temp = path.parent / f".write-{secrets.token_hex(8)}.tmp"
     fd = create_new_inside(folder, temp)
     try:
@@ -287,6 +294,20 @@ def replace_bytes(folder: Path, path: Path, data: bytes) -> None:
     finally:
         if os.path.lexists(temp):
             os.unlink(temp)
+
+
+def keep_copy(folder: Path, name: str, data: bytes) -> str:
+    """Save ``data`` in the history folder, never over an earlier copy.
+    Returns the name it got."""
+    for number in itertools.count(1):
+        path = folder / HISTORY_DIRNAME / (name if number == 1 else f"{name}.{number}")
+        try:
+            fd = create_new_inside(folder, path)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        return path.name
 
 
 def _rename(folder: Path, old: str, new: str) -> None:
@@ -384,7 +405,11 @@ def check_record(folder: Path, record: Mapping[str, Any], valid_slug) -> None:
                 and isinstance(s[1], str) and isinstance(s[2], str) for s in spans
             ):
                 raise bad(rel)
+        moved_into = {str(m["to"]).partition("/")[0] for m in record["moved"]}
         for readme in record["readmes"]:
+            # A run makes a rollup folder only to move notes into it.
+            if readme["created"] and str(readme["path"]).partition("/")[0] not in moved_into:
+                raise bad(readme)
             if readme["path"] not in {f"{s}/README.md" for s in slugs} or not inside(readme["path"]):
                 raise bad(readme["path"])
             if not all(isinstance(line, str) for line in readme.get("added", [])):
@@ -395,12 +420,37 @@ def check_record(folder: Path, record: Mapping[str, Any], valid_slug) -> None:
         raise MoveRefused("history record is malformed; refusing") from None
 
 
-def revert(folder: Path, record: Mapping[str, Any], *, rolling_back: bool = False) -> list[str]:
+def _removals(folder: Path, record: Mapping[str, Any], moved_to: Mapping[str, str]) -> list[str]:
+    """The files a revert of ``record`` removes: each README the run created,
+    and on 2.0 the generated files that are all a folder it made would hold."""
+    created = [r["path"] for r in record["readmes"] if r["created"] and os.path.lexists(folder / r["path"])]
+    removed = list(created)
+    for slug in record["made_dirs"]:
+        target = folder / slug
+        if not folder_is_2_0(folder) or not os.path.isdir(target) or os.path.islink(target):
+            continue
+        staying = [n for n in sorted(os.listdir(target))
+                   if f"{slug}/{n}" not in moved_to and f"{slug}/{n}" not in created]
+        if all(is_generated_name(n) for n in staying):
+            removed += [f"{slug}/{n}" for n in staying]
+    return removed
+
+
+def revert(
+    folder: Path,
+    record: Mapping[str, Any],
+    *,
+    rolling_back: bool = False,
+    announce: Optional[Callable[[list[str], list[str]], None]] = None,
+    dry_run: bool = False,
+) -> list[str]:
     """Put back what ``record`` describes, as far as it was applied.
 
     A file unchanged since the run gets its exact bytes back. A file edited
     since keeps the edit and has only its links turned round. Everything is
-    checked before the first change. Returns notes for the operator.
+    checked before the first change, ``announce`` gets the files to be
+    rewritten and removed, and unless this is a rollback each of them is copied
+    into the history folder first. Returns notes for the operator.
     """
     moves = {m["from"]: m["to"] for m in record["moved"]}
     back = {new: old for old, new in moves.items()}
@@ -473,6 +523,22 @@ def revert(folder: Path, record: Mapping[str, Any], *, rolling_back: bool = Fals
     # A failure here puts back what the revert itself changed, so that running
     # it again starts from the same state.
     previous = {now: read_bytes_no_follow(folder / now, root=folder) for now in writes}
+    removals = _removals(folder, record, back)
+    if announce:
+        announce(sorted(writes), removals)
+    if dry_run:
+        return notes
+    if not rolling_back:
+        # The record is store content, so it cannot vouch for what may be lost.
+        for rel in sorted({*writes, *removals}):
+            data = previous.get(rel)
+            if data is None:
+                data = read_bytes_no_follow(folder / rel, root=folder)
+            if rel in created:
+                name = f"{record['timestamp']}-{posixpath.dirname(rel)}.README.saved"
+            else:
+                name = f"{record['timestamp']}-{rel.replace('/', '--')[-40:]}.saved"
+            notes.append(f"{rel}: saved a copy as {keep_copy(folder, name, data)}")
     written: list[str] = []
     returned: list[tuple[str, str]] = []
     try:
@@ -504,13 +570,8 @@ def revert(folder: Path, record: Mapping[str, Any], *, rolling_back: bool = Fals
         path = folder / rel
         if not os.path.lexists(path):
             continue
-        data = read_bytes_no_follow(path, root=folder)
-        if _sha(data) != readme.get("after"):
-            if rolling_back:
-                continue  # not the README this run writes
-            saved = folder / HISTORY_DIRNAME / f"{record['timestamp']}-{posixpath.dirname(rel)}.README.saved"
-            replace_bytes(folder, saved, data)
-            notes.append(f"{rel} was edited after the run: saved a copy as {saved.name}")
+        if rolling_back and _sha(read_bytes_no_follow(path, root=folder)) != readme.get("after"):
+            continue  # not the README this run writes
         path.unlink()
     for slug in record["made_dirs"]:
         target = folder / slug

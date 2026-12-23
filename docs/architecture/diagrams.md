@@ -1,6 +1,6 @@
 # MemForge Architecture Diagrams
 
-Version: 3.0.0. Read with the [architecture overview](overview.md) and the [threat model](threat-model.md).
+Version: 3.1.0. Read with the [architecture overview](overview.md) and the [threat model](threat-model.md).
 
 ## What MemForge is
 

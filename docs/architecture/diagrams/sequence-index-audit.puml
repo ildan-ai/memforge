@@ -59,7 +59,7 @@ alt work-tree waiver file differs from HEAD
 end
 Audit -> Audit : resolve scope, authority changes,\nconfig and snooze paths (case variants, committed links,\nlink chains followed as the file system does;\nsnooze folder link and config link BLOCKERs),\nwaiver, alias, deletion rules (live member into archive/ counts)
 Audit -> Audit : on a merge, leave a finding to the merged branch\nonly when the merge keeps the branch's result and\nevery branch commit behind it was judged
-Audit -> Audit : waive listed commits and those up to\nwaived_through, never one that\nchanges the waiver file; report "N waived"
+Audit -> Audit : waive listed commits and those up to waived_through;\non a waiver file change only its waiver edit,\nby full commit id, with a WARN; report "N waived"
 Audit --> Writer : violations, health; ~--strict exits 1 on any violation
 
 note right of Repo

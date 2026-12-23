@@ -913,8 +913,10 @@ def tier2_findings(
 
     R2: a finding whose commit is covered by `.memforge/audit-waivers.yaml`, as
     committed at HEAD, is suppressed from the BLOCKER list but REPORTED in a
-    visible "N waived" summary (waivers are never silent). Findings on a commit
-    that changes the waiver file are never waived. The file's `waived_through`
+    visible "N waived" summary (waivers are never silent). On a commit that
+    changes the waiver file only the "waiver edit" finding can be waived, by
+    listing that commit's full id, and it gets its own WARN; every other
+    finding there is never waived. The file's `waived_through`
     baseline waives the findings of one commit and its ancestors the same way
     and is reported as a count.
 
@@ -1080,7 +1082,8 @@ def tier2_findings(
                 continue
             audited.add(sha)
             # A waiver cannot vouch for a commit that wrote the waiver file: the
-            # file is the thing under review there.
+            # file is the thing under review there. The one exception is the
+            # "waiver edit" finding itself, for a commit listed by its full id.
             waivable = waiver_path not in paths
             findings = _commit_findings(
                 repo, store, sha, parents[0] if parents else None, subject, paths, anchors
@@ -1093,6 +1096,14 @@ def tier2_findings(
                     "BLOCKER", "migrate direction repeat", str(store), repeats[sha],
                 ))
             for severity, kind, path, message in findings:
+                if kind == "waiver edit" and sha in waivers.commits:
+                    waived.append(sha[:8])
+                    out.append((
+                        "WARN",
+                        f"commit {sha[:8]} ({subject!r}): waiver edit on {path} accepted "
+                        "because `waived_commits` lists its full commit id",
+                    ))
+                    continue
                 if waivable and _is_waived(sha, waivers):
                     waived.append(sha[:8])
                     continue

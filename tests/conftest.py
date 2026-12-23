@@ -3,9 +3,27 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import pytest
+
+from tests._model_guard import without_model_programs
+
+MIRRORS = pytest.StashKey[str]()
+
+
+def pytest_configure(config):
+    """Take installed model programs off PATH before any test module is read, so
+    the tests and the processes they start see none."""
+    mirrors = tempfile.mkdtemp(prefix="memforge-test-path-")
+    config.stash[MIRRORS] = mirrors
+    config.add_cleanup(lambda: shutil.rmtree(mirrors, ignore_errors=True))
+    os.environ["PATH"] = os.pathsep.join(
+        without_model_programs(entry, mirrors) if os.path.isabs(entry) else entry
+        for entry in os.environ.get("PATH", os.defpath).split(os.pathsep)
+    )
 
 
 @pytest.fixture
@@ -59,7 +77,8 @@ def _no_environment_scripts_folder(request, tmp_path_factory, monkeypatch):
     original = sysconfig.get_path
     real_scripts = original("scripts")
     if real_scripts and os.path.isabs(real_scripts):
-        monkeypatch.setenv("PATH", os.environ.get("PATH", os.defpath) + os.pathsep + real_scripts)
+        scripts = without_model_programs(real_scripts, request.config.stash[MIRRORS])
+        monkeypatch.setenv("PATH", os.environ.get("PATH", os.defpath) + os.pathsep + scripts)
 
     def get_path(name, *args, **kwargs):
         if name == "scripts":
