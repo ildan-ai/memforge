@@ -67,6 +67,29 @@ In a repository that has no commit yet, the audit prints `Tier 2 ... SKIPPED` an
 
 After a `memforge-resolve`, run this routine again: the resolve commit leaves `MEMORY.md` alone, so its competing-claims block is stale until `memory-index-gen` runs. The superseded memory keeps its pointer in `MEMORY.md`, as every top-level memory outside `archive/` does.
 
+## Keep the index short: roll notes into topic folders
+
+Agents load `MEMORY.md` at the start of a session, so `memory-index-gen` warns when it is over 180 lines. `memory-rollup` moves root notes into a topic folder, rewrites the links to them and leaves one line for the folder in `MEMORY.md`. Commit the store first, then preview and run:
+
+```bash
+memory-rollup --path . sweep --dry-run      # what would move
+memory-rollup --path . sweep                # move it
+memory-audit --strict --path .
+```
+
+`sweep` groups notes by their first `topic:` tag. It uses the folder that already carries the tag, or makes a new one when 5 or more notes share it (`--min`). It leaves pinned notes, notes without a topic, notes changed in the last 24 hours (`--quiet-hours`), name collisions and restricted notes where they are.
+
+To move notes you pick yourself, and to take a run back:
+
+```bash
+memory-rollup --path . create --slug build --description "Build notes" first.md second.md
+memory-rollup --path . add --slug build third.md
+memory-rollup --path . list
+memory-rollup --path . undo --slug build    # reverses the last run on that folder
+```
+
+`--path` goes before the subcommand. `undo` restores the files that were not edited since the run. It prints each file it rewrites or removes and keeps a copy of it in `.memforge-rollup-history/` (generated index files are rebuilt, not copied); `--dry-run` shows the list and changes nothing. A `README.md` that `memory-rollup` creates is marked `do_not_inject`, so recall does not return it.
+
 ## Step 3: share it (optional)
 
 A store that several people or agents write to is protected by signed commits and a signer list, checked by `memforge sync`. Setup for two people, a company with single sign-on, and keyless signing is in [Team setup](./team-bootstrap.md). The short version for `ssh` mode, run inside the store's repository (after `git init`, or after `git clone` for everyone but the creator):
@@ -133,7 +156,7 @@ You will see "now run `git add` + `git commit -m 'memforge: ...'`" instructions 
 - `memforge: resolve <decision_topic>` - the only commit that may transition memories to `status: superseded` for that topic.
 - `memforge: snooze <decision_topic>` / `memforge: config` / `memforge: alias <topic>` / `memforge: waiver` - each scoped to its own file.
 
-What `memory-audit` checks of this, over every commit reachable from HEAD: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. An old finding you accept is waived in the waiver file: `waived_through: "<full commit id>"` waives the findings of that commit and the ones before it (see `docs/audit-every-commit.md`). The commit-msg hook below catches a wrong prefix before the commit lands.
+What `memory-audit` checks of this, over every commit reachable from HEAD: a resolve commit may touch only its topic's members and snooze file; a change to `status: superseded`, a `superseded_by` write, a `decision_topic` change or the deletion of a topic member outside that topic's resolve commit is a BLOCKER; so is a `.memforge/config.yaml` change outside a config-only `memforge: config` commit, and a `.memforge/audit-waivers.yaml` change outside a waiver-only `memforge: waiver` commit. A waiver-file change under another subject is accepted only when `waived_commits` lists that commit's full id; every other finding on the commit is still reported, and every audit repeats a WARN for each commit accepted that way. A snooze file change outside a single-file `memforge: snooze <topic>` commit, and a `topic_aliases` change outside resolve or a single-file `memforge: alias <topic>` commit, are MAJORs. Waivers are read only as committed at HEAD. Other old findings you accept go in the waiver file too: `waived_through: "<full commit id>"` waives the findings of that commit and the ones before it. It does not waive a label change, or any finding on a commit that changes the waiver file (see `docs/audit-every-commit.md`). The commit-msg hook below catches a wrong prefix before the commit lands.
 
 Always use the prefix the CLI suggests.
 

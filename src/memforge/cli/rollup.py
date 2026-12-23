@@ -60,6 +60,7 @@ from memforge.cli._rollup_moves import (
     build_plan,
     check_record,
     is_generated_index,
+    keep_copy,
     revert,
     set_count,
 )
@@ -74,9 +75,11 @@ from memforge.discovery import (
     copy_file_inside,
     create_new_inside,
     folder_form,
+    folder_is_2_0,
     is_generated_name,
     read_bytes_no_follow,
     read_text_no_follow,
+    walk_md_files,
     write_text_inside,
 )
 from memforge.frontmatter import parse as _parse_frontmatter
@@ -383,7 +386,7 @@ def cmd_create(
         if p.name == "MEMORY.md":
             sys.stderr.write(f"error: refusing to move MEMORY.md\n")
             return 2
-        if two_oh and (p.name == "README.md" or is_generated_name(p.name)):
+        if p.name.casefold() == "readme.md" or (two_oh and is_generated_name(p.name)):
             sys.stderr.write(f"error: refusing to move {visible(p.name)}\n")
             return 2
         # Kept as named, never resolved: a committed link would otherwise put
@@ -427,6 +430,7 @@ def cmd_create(
         "last_reviewed": ymd,
         "status": "active",
         "pinned": False,
+        "do_not_inject": True,
     }
     readme_body = README_BODY_TEMPLATE.format(
         title=final_title,
@@ -628,6 +632,7 @@ def _new_readme(
         "last_reviewed": ymd,
         "status": "active",
         "pinned": False,
+        "do_not_inject": True,
     }
     _refuse_hiding(folder, fm["sensitivity"], names)
     pointers = "\n".join(_pointer(folder, n) for n in names)
@@ -738,12 +743,13 @@ def _root_note(folder: Path, f: Path) -> str:
 
 
 def _rollup_readme(folder: Path, slug: str) -> bool:
-    """Whether ``slug`` is a real folder with a regular README.md."""
+    """Whether ``slug`` is a real folder with a regular README.md, so spelled."""
     target = folder / slug
     readme = target / "README.md"
     return (
         os.path.isdir(target) and not os.path.islink(target)
         and os.path.isfile(readme) and not os.path.islink(readme)
+        and "README.md" in os.listdir(target)
     )
 
 
@@ -823,12 +829,12 @@ def _sweep_reason(folder: Path, path: Path, newest: float) -> tuple[Optional[str
 
 def _plan_sweep(folder: Path, minimum: int, quiet_hours: float):
     two_oh = folder_form(folder) == "2.0"
-    newest = time.time() - quiet_hours * 3600
+    newest = time.time() - quiet_hours * 3600 if quiet_hours else float("inf")
     by_topic: dict[str, list[str]] = {}
     skipped: list[tuple[str, str]] = []
     restricted = 0
     for path in sorted(folder.glob("*.md")):
-        if path.name in ("MEMORY.md", "README.md") or (two_oh and is_generated_name(path.name)):
+        if path.name == "MEMORY.md" or path.name.casefold() == "readme.md" or (two_oh and is_generated_name(path.name)):
             continue
         topic, reason = _sweep_reason(folder, path, newest)
         if reason == "restricted":
@@ -986,8 +992,8 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
     moves = record.get("moved", [])
     pairs: list[tuple[Path, Path]] = []
     bad = None if readme is not None and readme.name == "README.md" else readme_recorded
-    if bad is None and not isinstance(moves, list):
-        bad = moves
+    if bad is None and (not isinstance(moves, list) or not moves):
+        bad = moves  # create moves at least one note
     for m in moves if bad is None else []:
         src = _recorded_file(m.get("to"), target_dir) if isinstance(m, dict) else None
         dst = _recorded_file(m.get("from"), folder) if isinstance(m, dict) else None
@@ -1026,16 +1032,43 @@ def cmd_undo(folder: Path, slug: str, dry_run: bool) -> int:
     print(f"  history record: {record_path}")
     print(f"  rollup folder:  {target_dir}")
     for src, dst in pairs:
-        print(f"    move-back: {visible(src.name)} -> {visible(dst.name)}")
-    print(f"  remove: {target_dir}/README.md + {target_dir}/")
-
-    if dry_run:
-        print("\n[dry-run] no changes written")
-        return 0
+        print(f"    move-back: {visible(slug)}/{visible(src.name)} -> {visible(dst.name)}")
+    print(f"    remove: {visible(slug)}/README.md (a copy is kept in {HISTORY_DIRNAME}/)")
 
     rewriter = find_link_rewriter()
     if _rewriter_inside(rewriter, folder):
         return 2
+    if rewriter is not None:
+        # The rewriter's own preview names every file whose links it rewrites.
+        for src, dst in pairs:
+            if not os.path.exists(src):
+                continue
+            preview = subprocess.run(
+                [str(rewriter), "--path", str(folder), "rename", str(src), str(dst), "--dry-run"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+            )
+            if preview.returncode != 0:
+                sys.stderr.write(preview.stderr)
+                sys.stderr.write("error: the link rewriter cannot preview this undo; nothing changed\n")
+                return 2
+            # Its own closing line is about the preview, not about this run.
+            print(preview.stdout.replace("\n(dry-run; no changes written)\n", "").rstrip("\n"))
+
+    if dry_run:
+        print("\n[dry-run] no changes written")
+        return 0
+    sys.stdout.flush()  # the list is out before the first change
+
+    if os.path.lexists(readme):
+        try:
+            data = read_bytes_no_follow(readme, root=folder)
+            saved = keep_copy(folder, f"{record_path.stem}.README.saved", data)
+        except OSError as exc:
+            sys.stderr.write(f"error: cannot keep a copy of {readme}: {visible(exc)}; nothing changed\n")
+            return 2
+        print(f"  note: saved a copy of {visible(slug)}/README.md as {visible(saved)}")
     skipped = 0
     for src, dst in pairs:
         if not os.path.exists(src):
@@ -1108,6 +1141,28 @@ def _records_for(folder: Path, history_dir: Path, slug: str) -> list[Path]:
     return out
 
 
+def _show_changes(folder: Path, rewritten: list[str], removed: list[str]) -> None:
+    """Every file an undo is about to rewrite or remove, one a line."""
+    for rel in rewritten:
+        print(f"    rewrite: {visible(rel)}")
+    for rel in removed:
+        print(f"    remove: {visible(rel)}")
+    try:
+        text = read_text_no_follow(folder / "MEMORY.md", root=folder)
+    except (OSError, UnicodeDecodeError):
+        text = ""  # _refresh_index reports it
+    if is_generated_index(text):
+        print("    regenerate: MEMORY.md")
+        if folder_is_2_0(folder):
+            for path in walk_md_files(folder, skip_dirs=(".git", ".memforge", HISTORY_DIRNAME)):
+                rel = path.relative_to(folder).as_posix()
+                if path.name == "index.md" and rel not in removed:
+                    print(f"    regenerate: {visible(rel)}")
+    if rewritten or removed:
+        print(f"  a copy of each file rewritten or removed is kept in {HISTORY_DIRNAME}/")
+    sys.stdout.flush()
+
+
 def _undo_record(folder: Path, record_path: Path, record: dict, dry_run: bool) -> int:
     try:
         with holding(folder):
@@ -1116,10 +1171,12 @@ def _undo_record(folder: Path, record_path: Path, record: dict, dry_run: bool) -
             print(f"  history record: {record_path}")
             for move in record["moved"]:
                 print(f"    move-back: {visible(move['to'])} -> {visible(move['from'])}")
+            notes = revert(
+                folder, record, announce=lambda *files: _show_changes(folder, *files), dry_run=dry_run
+            )
             if dry_run:
                 print("\n[dry-run] no changes written")
                 return 0
-            notes = revert(folder, record)
             undone = record_path.parent / f"{record_path.stem}.undone.json"
             record = {**record, "operation": "undone", "undone_at": now_ts()}
             write_text_inside(folder, undone, json.dumps(record, indent=1) + "\n")

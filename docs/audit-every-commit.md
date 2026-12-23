@@ -34,7 +34,7 @@ The line it adds looks like this (a full 40-character id, in quotes; 64 characte
 waived_through: "0123456789abcdef0123456789abcdef01234567"
 ```
 
-The command creates the file only when it is missing. If the file already exists, the command leaves it alone: add the line by hand, with the quotes, using the output of `git rev-parse HEAD`, and then run the last two commands. The commit must touch only that file, and its subject must be `memforge: waiver`. Any other commit that changes the waiver file is a BLOCKER, as before.
+The command creates the file only when it is missing. If the file already exists, the command leaves it alone: add the line by hand, with the quotes, using the output of `git rev-parse HEAD`, and then run the last two commands. The commit must touch only that file, and its subject must be `memforge: waiver`. Any other commit that changes the waiver file is a BLOCKER, until you accept it by its full id (see [A waiver file change under another subject](#a-waiver-file-change-under-another-subject)).
 
 The next audit reports what the line did, as warnings that do not fail `--strict`:
 
@@ -48,9 +48,28 @@ Every later audit repeats both, and a later commit that moves the baseline forwa
 - It waives the findings of that commit and of every commit before it. Findings on later commits are judged as usual, so a new violation still fails the audit.
 - It waives nothing when the id is short, is all digits without quotes (YAML reads that as a number and drops leading zeros), names no commit in this repository, or is not HEAD or an ancestor of HEAD. The audit prints a warning that says which, and the old findings stay. Keep the quotes anyway: an id that is not all digits is honored without them, but `memory-dlp-scan` exempts only the quoted form and reports the bare id as a secret.
 - It does not waive a label change (`sensitivity lowering`, `access label change`). Those were already judged over the whole history, and export stops on them. To accept one, list its commit under `waived_commits`, as before.
-- It never waives a finding on a commit that changes the waiver file.
+- It never waives a finding on a commit that changes the waiver file. To accept a `waiver edit` finding there, see the next section.
 - To accept only some findings, do not use the baseline. List those commits under `waived_commits` instead.
 - It is not a security control. Anyone who can write the repository can write it, so require review of `.memforge/audit-waivers.yaml` (a code-owner rule on that path) where you have untrusted writers.
+
+## A waiver file change under another subject
+
+A commit that changed the waiver file under any other subject, or changed it together with other files, is reported as `waiver edit`. History cannot be edited without a force-push, so you can accept it instead. Get the full id of the commit the audit names, list it under `waived_commits`, and commit the waiver file alone with the subject `memforge: waiver`:
+
+```bash
+git rev-parse <id from the finding>
+```
+
+```yaml
+waived_commits:
+  - "0123456789abcdef0123456789abcdef01234567"
+```
+
+- Only the full id in lower case counts (40 characters, or 64 in a SHA-256 repository). A short id and `waived_through` do not accept a `waiver edit`.
+- Only the `waiver edit` finding is accepted. Every other finding on that commit is still reported.
+- Every audit repeats a warning for each accepted commit, with its short id, subject and path. The warning does not fail `--strict`.
+- This needs MemForge 3.1.0. A 3.0.0 `memory-audit` does not honor the listing and still reports a BLOCKER, so upgrade everyone who checks the store first.
+- This loosens the rule: someone who can write to a store can clear their own waiver edit with a second, visible `memforge: waiver` commit. Review changes to the waiver file where you have untrusted writers.
 
 ## If your waiver file has `superseded_transition_waived_before`
 

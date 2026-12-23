@@ -39,7 +39,7 @@ Full quickstart at [`docs/quickstart.md`](./docs/quickstart.md). Shared-store se
 
 If you use MemForge in research or publications, please cite:
 
-> Hiltz, Mike. *MemForge: Portable, agent-neutral persistent memory format for AI coding agents (v3.0.0)*. Zenodo, 2026. DOI: [10.5281/zenodo.20113963](https://doi.org/10.5281/zenodo.20113963)
+> Hiltz, Mike. *MemForge: Portable, agent-neutral persistent memory format for AI coding agents (v3.1.0)*. Zenodo, 2026. DOI: [10.5281/zenodo.20113963](https://doi.org/10.5281/zenodo.20113963)
 
 The DOI above is the version-agnostic concept DOI; it always resolves to the latest archived release.
 
@@ -232,7 +232,7 @@ The 13 key-system commands from 0.5.x (`init-operator`, `operator-registry`, `ro
 | `memory-link-rewriter` | UID-based cross-folder link integrity (`check`, `rename`, `rename-batch`, `upgrade`). `rename`/`rename-batch` also rewrite `[[wikilinks]]` (including `[[token\|display]]`) so a rename does not orphan inbound wikilinks. |
 | `memory-audit-log` | Append-only hash chain. `verify` detects accidental corruption and an edit that does not recompute the chain. It does not detect a rewrite or truncation by someone who can write the file; keep the log in the signed store or ship it off the machine for that. JSONL on disk, exports CEF for SIEM. |
 | `memory-dedup` | LLM-backed near-duplicate detection. Local-only by default; reports candidates, never writes. |
-| `memory-rollup` | Moves notes into topic folders: create / add / sweep / undo / list. Maintains an undo ledger. |
+| `memory-rollup` | Moves notes into topic folders: create / add / sweep / undo / list. Maintains an undo ledger. A README it creates is marked `do_not_inject`, so recall does not return it, while the index still lists it. |
 | `memory-query` | Filter memories by topic, type, tag, status, owner, date range, or text. |
 | `memory-recall` | Query-triggered recall (v0.6.0): inject the descriptions of memories whose triggers match a query. Reads the recall index, a local cache it rebuilds when the memory files changed; fail-open-empty. |
 | `memory-lint` | Recall-readiness + token-cost quality analysis (v0.6.1). Collision-based recall scoring, always-set / description-length / body-length findings. Read-only; local-only by default, optional model-assisted suggestions behind explicit opt-in. |
@@ -287,6 +287,7 @@ Format invariants are in [`spec/SPEC.md`](./spec/SPEC.md). Topic taxonomy is in 
 | v2.0.1 | 2026-12-11 | Patch: a Claude Code hook, `adapters/claude-code/hooks/restore-memory-header.py`, keeps the MemForge header on memories written through Claude Code, whose `Write` and `Edit` tools move most header keys under `metadata:` in its `autoMemoryDirectory`. Spec stays 2.0.0; its text now states that version and the full list of keys that stay bare. |
 | v2.0.2 | 2026-12-16 | Patch: `memforge migrate --dry-run` and `memforge migrate` name every unresolved link; a memory whose `access` value cannot be read as labels (`access: no` and `access: false` included) is restricted in recall, index generation, lint and dedup; `memforge-detect` reads lint and cluster output correctly and exits 1 when a check could not run; `memory-dlp-scan --memory-folders` scans every file, archives included, apart from the public values MemForge writes itself (fingerprints, commit ids, public keys), so a `--strict` gate that was green can fail; `memory-audit` and `memory-dlp-scan` read each store's own config. Spec stays 2.0.0. |
 | v3.0.0 | 2026-12-17 | Major (spec 2.0.0 -> 3.0.0; the folder format stays 2.0.0, no migration). Security: a store folder's own git config could start a program during `memory-audit` or `memory-dlp-scan`, and the audit could report clean over a violation in several crafted histories; every git command now pins those settings, history git cannot read is a BLOCKER (except in shallow or partial clones), and 2.0.3 carries the code execution fix for 2.0. `memory-audit` judges every commit, not the last 30 days, so a store with an old violation needs a `waived_through` baseline line (`docs/audit-every-commit.md`); `memory-index-gen` makes hook and heading text inert in GitHub Markdown and encodes link paths. Everyone who writes or checks a shared store upgrades together: see `docs/upgrading-to-3.0.md`. |
+| v3.1.0 | 2026-12-23 | Minor (spec 3.0.0 -> 3.1.0; the folder format stays 2.0.0, no migration). `memory-rollup` works on a 2.0 store and gains `add` and `sweep`; `MEMORY.md` is shorter. One audit rule is looser: a waiver-file change made under another commit subject can be accepted by listing that commit's full id, so a store with such a commit can pass `--strict`. A 3.0.0 `memory-audit` still fails that store, and 3.0.0 reports the new `MEMORY.md` as drift: everyone who writes or checks a shared store upgrades together. `memory-rollup create` no longer overwrites a note named `readme.md` on macOS or Windows. |
 
 The v0.5.x rows above describe the in-repo signing model that 1.0 removed. For what the package implements today for team use, and what it does not, see [`docs/team-bootstrap.md`](./docs/team-bootstrap.md) "Implementation status".
 
