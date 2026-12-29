@@ -13,10 +13,9 @@ description fields. memory-dedup warns on descriptions > 50 characters
 (default) and refuses to ship descriptions at all in --redact-descriptions
 mode.
 
-Scope: TOP-LEVEL ONLY. collect_catalog walks only top-level *.md files and does
-NOT recurse into rollup subfolders, matching memory-cluster-suggest (and unlike
-memory-query / memory-lint, which recurse). Near-duplicates that live in a
-topic subfolder are out of dedup's scope (dedup-recursion-01).
+Scope: every memory in the folder and its topic subfolders. archive/, .archive/, .memforge/ and .git/
+are not read, and neither is MEMORY.md, a subfolder README.md or a subfolder file with no frontmatter.
+A catalog too long for one prompt is sent in several (see --max-prompt-chars).
 """
 
 from __future__ import annotations
@@ -27,14 +26,17 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
 from memforge._terminal import terminal_safe, visible
 from memforge._programs import ProgramInFolder, find_program_outside  # noqa: E402
-from memforge.discovery import access_error, folder_is_2_0, is_generated_name, read_text_no_follow  # noqa: E402
+from memforge.cli._dedup_batches import plan_batches  # noqa: E402
+from memforge.discovery import access_error, folder_is_2_0, is_generated_name, read_text_no_follow, walk_md_files  # noqa: E402
 from memforge.frontmatter import parse  # noqa: E402
 from memforge.bundle_view import memory_view  # noqa: E402
+from memforge.paths import ARCHIVE_DIRNAMES  # noqa: E402
 
 
 def _default_path() -> Path:
@@ -76,6 +78,10 @@ from memforge.recall import _access_labels, _access_ok, _sensitivity_label, _sen
 # for cloud export.
 CLOUD_SENSITIVITY_CEILING = "internal"
 
+MAX_PROMPT_CHARS = 12000   # one prompt; a local model's context window is small
+MAX_DISPATCH_SECONDS = 1500
+MAX_FAILURES_IN_A_ROW = 3
+
 
 def cloud_egress_eligible(fm: dict) -> Optional[str]:
     """Return None when this memory's description may be shipped to a CLOUD
@@ -113,10 +119,13 @@ def collect_catalog(
     redact_descriptions: bool,
     warn_threshold: int,
     cloud_dispatch: bool = False,
+    texts: Optional[list[str]] = None,
 ) -> tuple[list[Path], list[str], list[str]]:
-    """Walk top-level .md files, extract name/type/description.
+    """Walk the store's .md files, extract name/type/description.
 
-    Returns (file_paths, catalog_lines, warnings). When redact_descriptions
+    Returns (file_paths, catalog_lines, warnings). A `texts` list, when given,
+    receives one comparison string per file for local use only; it is never
+    sent. When redact_descriptions
     is True, descriptions are replaced with "[redacted]" before any prompt
     construction. Warnings list flags any description longer than
     warn_threshold characters so the operator sees them on stderr before
@@ -140,18 +149,27 @@ def collect_catalog(
     # 1.x folder may hold a memory with that name.
     skip_generated = folder_is_2_0(folder)
 
-    candidates = sorted(folder.glob("*.md"))
+    candidates = sorted(
+        walk_md_files(folder, skip_dirs=(*ARCHIVE_DIRNAMES, ".memforge", ".git")),
+        key=lambda p: p.relative_to(folder).as_posix(),
+    )
     idx = 0
     for f in candidates:
+        rel = f.relative_to(folder).as_posix()
+        nested = f.parent != folder
         if f.name == "MEMORY.md":
             continue
         if skip_generated and is_generated_name(f.name):
+            continue
+        if nested and f.name == "README.md":
             continue
         try:
             text = read_text_no_follow(f, root=folder)
         except (OSError, UnicodeDecodeError):
             continue
         fm, _ = parse(text)
+        if nested and not fm:
+            continue
         # Resolve 2.0-form frontmatter to 1.0 names; a 1.0-form file is unchanged.
         # An unreadable memory is left out entirely (it never reaches a dispatcher).
         view = memory_view(fm)
@@ -166,7 +184,7 @@ def collect_catalog(
         # `len(desc) > 0` would fire on every non-empty description, which is the
         # opposite of disabling it.
         if warn_threshold > 0 and len(desc) > warn_threshold:
-            warnings.append(f"  {f.name}: description is {len(desc)} chars (>{warn_threshold}); review for sensitive content")
+            warnings.append(f"  {rel}: description is {len(desc)} chars (>{warn_threshold}); review for sensitive content")
 
         # Cloud-egress sensitivity/access containment runs BEFORE the redaction
         # flag, so it cannot be overridden by --no-redact-descriptions.
@@ -174,7 +192,7 @@ def collect_catalog(
         if egress_skip:
             desc_to_ship = f"[redacted: {egress_skip}; not cloud-eligible]"
             warnings.append(
-                f"  {f.name}: description withheld from cloud dispatch "
+                f"  {rel}: description withheld from cloud dispatch "
                 f"({egress_skip}); sensitivity/access label is above the "
                 f"cloud-egress ceiling"
             )
@@ -185,7 +203,9 @@ def collect_catalog(
 
         idx += 1
         files.append(f)
-        lines.append(f"{idx} | {f.name} | [{type_}] {name}: {desc_to_ship}")
+        lines.append(f"{idx} | {f.name if egress_skip else rel} | [{type_}] {name}: {desc_to_ship}")
+        if texts is not None:
+            texts.append(f"{name} {desc} {f.stem}")
 
     return files, lines, warnings
 
@@ -210,6 +230,81 @@ Example output:
 """
 
 
+def _ask(dispatcher: str, prompt: str) -> Optional[list]:
+    # shell=True executes the OPERATOR-supplied dispatcher string verbatim
+    # (dedup-shell-injection-06). The prompt (which may carry hostile memory
+    # descriptions) is passed on STDIN, never interpolated into the command, so
+    # crafted memory content cannot inject shell. The dispatcher string itself
+    # comes from --dispatcher / MEMORY_DEDUP_DISPATCHER / probed PATH, all
+    # operator-controlled and trusted as such; treat env/flag values as trusted.
+    try:
+        proc = subprocess.run(
+            dispatcher,
+            shell=True,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired:
+        sys.stderr.write("error: dispatcher timed out after 300s\n")
+        return None
+
+    response = proc.stdout.strip()
+    if not response:
+        sys.stderr.write(
+            f"error: dispatcher returned no output. Check '{dispatcher}' is callable.\n"
+            f"       stderr: {proc.stderr.strip()[:200]}\n"
+        )
+        return None
+
+    json_text = re.sub(r"^```(?:json)?\s*$", "", response, flags=re.MULTILINE).strip()
+    if json_text.endswith("```"):
+        json_text = json_text[:-3].rstrip()
+
+    try:
+        groups = json.loads(json_text)
+        if not isinstance(groups, list):
+            raise ValueError("response is not a JSON array")
+    except (json.JSONDecodeError, ValueError) as e:
+        sys.stderr.write(f"warning: response was not valid JSON ({e}). Raw response:\n----\n{response}\n----\n")
+        return None
+
+    return groups
+
+
+def _id_list(group: dict) -> list:
+    """The group's ids, or an empty list when the model sent something else."""
+    ids = group.get("ids")
+    return ids if isinstance(ids, list) else []
+
+
+def _filter_batch_groups(answer: list, batch_ids: list[int]) -> list[dict]:
+    """Keep well-formed groups whose ids belong to this batch, dropping repeats."""
+    allowed = set(batch_ids)
+    seen: set[frozenset[int]] = set()
+    kept_groups: list[dict] = []
+    for g in answer:
+        if not isinstance(g, dict):
+            continue
+        kept: list[int] = []
+        for i in _id_list(g):
+            try:
+                value = int(i)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if value in allowed:
+                kept.append(value)
+        if len(kept) < 2:
+            continue
+        key = frozenset(kept)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept_groups.append({"ids": kept, "reason": g.get("reason", "")})
+    return kept_groups
+
+
 @terminal_safe
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -225,13 +320,10 @@ content. See SPEC.md §sensitivity-and-redaction.
 """,
     )
     parser.add_argument("--path", type=Path, default=DEFAULT_PATH,
-                        help="Memory folder to scan (default: the global-memory "
-                             "folder). Scope is TOP-LEVEL ONLY by design: dedup "
-                             "scans only top-level *.md and does NOT recurse into "
-                             "rollup subfolders (auth/, billing/, infra/, etc.). "
-                             "This differs from memory-query / memory-lint, which "
-                             "recurse. Near-duplicates inside a subfolder are out "
-                             "of scope.")
+                        help="Memory folder to scan, topic subfolders included "
+                             "(default: the global-memory folder). archive/ is not read.")
+    parser.add_argument("--max-prompt-chars", type=int, default=MAX_PROMPT_CHARS,
+                        help="Most characters of catalog in one prompt (default: %(default)s).")
     parser.add_argument("--dispatcher", default=None,
                         help="Command that reads prompt on stdin, prints response on stdout")
     parser.add_argument("--allow-cloud-dispatcher", action="store_true",
@@ -289,11 +381,13 @@ content. See SPEC.md §sensitivity-and-redaction.
     # apply (a local model never leaves the box). (dedup-sensitivity-02)
     cloud_dispatch = args.allow_cloud_dispatcher and not is_local_dispatcher(dispatcher)
 
+    texts: list[str] = []
     files, catalog_lines, warnings = collect_catalog(
         target,
         redact_descriptions=redact,
         warn_threshold=args.description_warn_threshold,
         cloud_dispatch=cloud_dispatch,
+        texts=texts,
     )
     if not files:
         print(f"No memory files found in {target}")
@@ -312,55 +406,74 @@ content. See SPEC.md §sensitivity-and-redaction.
         f"  redact-descriptions: {redact}\n\n"
     )
 
-    catalog = "\n".join(catalog_lines)
-    prompt = PROMPT_TEMPLATE.format(n=len(files), catalog=catalog)
-
-    # shell=True executes the OPERATOR-supplied dispatcher string verbatim
-    # (dedup-shell-injection-06). The prompt (which may carry hostile memory
-    # descriptions) is passed on STDIN, never interpolated into the command, so
-    # crafted memory content cannot inject shell. The dispatcher string itself
-    # comes from --dispatcher / MEMORY_DEDUP_DISPATCHER / probed PATH, all
-    # operator-controlled and trusted as such; treat env/flag values as trusted.
-    try:
-        proc = subprocess.run(
-            dispatcher,
-            shell=True,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-    except subprocess.TimeoutExpired:
-        sys.stderr.write("error: dispatcher timed out after 300s\n")
-        return 2
-
-    response = proc.stdout.strip()
-    if not response:
+    if len("\n".join(catalog_lines)) >= args.max_prompt_chars:
+        # A prompt holds at least a pair, so no one entry may fill more than half.
+        half = max(args.max_prompt_chars // 2 - 1, 0)
+        catalog_lines = [line[:half] for line in catalog_lines]
+    batches = plan_batches(catalog_lines, texts, args.max_prompt_chars)
+    whole = len(batches) == 1 and len(batches[0]) == len(files)
+    sent = len({i for batch in batches for i in batch})
+    if not whole:
         sys.stderr.write(
-            f"error: dispatcher returned no output. Check '{dispatcher}' is callable.\n"
-            f"       stderr: {proc.stderr.strip()[:200]}\n"
+            f"  prompts: {len(batches)}, holding {sent} of {len(files)} entries (likely pairs only; "
+            "notes that share few words are not compared)\n\n"
         )
-        return 2
 
-    json_text = re.sub(r"^```(?:json)?\s*$", "", response, flags=re.MULTILINE).strip()
-    if json_text.endswith("```"):
-        json_text = json_text[:-3].rstrip()
+    started = time.monotonic()
+    failed = 0
+    failures_in_a_row = 0
+    groups: list = []
+    for batch in batches:
+        if ((time.monotonic() - started) >= MAX_DISPATCH_SECONDS
+                or failures_in_a_row >= MAX_FAILURES_IN_A_ROW):
+            failed += 1
+            continue
+        ids = [i + 1 for i in batch]
+        catalog = "\n".join(catalog_lines[i] for i in batch)
+        prompt = PROMPT_TEMPLATE.format(n=len(batch), catalog=catalog)
+        answer = _ask(dispatcher, prompt)
+        if answer is None:
+            failed += 1
+            failures_in_a_row += 1
+            continue
+        failures_in_a_row = 0
+        if whole:
+            groups.extend(answer)
+        else:
+            groups.extend(_filter_batch_groups(answer, ids))
 
-    try:
-        groups = json.loads(json_text)
-        if not isinstance(groups, list):
-            raise ValueError("response is not a JSON array")
-    except (json.JSONDecodeError, ValueError) as e:
-        sys.stderr.write(f"warning: response was not valid JSON ({e}). Raw response:\n----\n{response}\n----\n")
-        return 2
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        group_files: list[str] = []
+        for i in _id_list(g):
+            try:
+                idx = int(i) - 1
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if 0 <= idx < len(files):
+                group_files.append(files[idx].relative_to(target).as_posix())
+        g["files"] = group_files
+
+    if failed > 0:
+        if failed == len(batches):
+            return 2
+        sys.stderr.write(
+            f"error: {failed} of {len(batches)} prompts were not answered; these results are partial\n"
+        )
 
     if args.json:
         print(json.dumps(groups, indent=2))
-        return 0
+        return 2 if failed > 0 else 0
 
     if not groups:
-        print(f"No near-duplicates flagged across {len(files)} entries.")
-        return 0
+        if failed == 0 and whole:
+            print(f"No near-duplicates flagged across {len(files)} entries.")
+        elif failed == 0 and batches:
+            print(f"No near-duplicates flagged in {sent} of {len(files)} entries sent to the model.")
+        elif failed == 0:
+            print(f"No likely pairs among {len(files)} entries; nothing was sent to the model.")
+        return 2 if failed > 0 else 0
 
     print(f"Candidate duplicate groups ({len(groups)}):\n")
     for g in groups:
@@ -371,8 +484,8 @@ content. See SPEC.md §sensitivity-and-redaction.
             try:
                 idx = int(i) - 1
                 if 0 <= idx < len(files):
-                    names.append(files[idx].name)
-            except (TypeError, ValueError):
+                    names.append(files[idx].relative_to(target).as_posix())
+            except (TypeError, ValueError, OverflowError):
                 continue
         if not names:
             continue
@@ -383,7 +496,7 @@ content. See SPEC.md §sensitivity-and-redaction.
 
     print("Review each group and decide: merge, keep both, or drop one.")
     print("memory-dedup never edits memory files; it only surfaces candidates.")
-    return 0
+    return 2 if failed > 0 else 0
 
 
 if __name__ == "__main__":

@@ -8,6 +8,16 @@ The version number tracked here is the **package / tooling** version. The on-dis
 
 ## [Unreleased]
 
+### Changed
+
+- `memory-dedup` reads topic subfolders, not only top-level files. It skips `archive/`, `.archive/`, `.memforge/`, `.git/`, `MEMORY.md`, a subfolder `README.md` and a subfolder file with no frontmatter. A file in a subfolder is named by its relative path; a description withheld from a cloud model is sent with the file name only, without the folder. Item ids for duplicate findings in the `memforge-detect` queue change.
+- A catalog longer than `--max-prompt-chars` (default 12000) is sent in several prompts. Notes are compared locally by the words they share, and only likely pairs are sent. **A pair that shares few words, or whose two notes each have closer matches, is not sent to the model and is not reported.** A catalog that fits in one prompt is sent whole, as before.
+- `memory-dedup --json` adds `files` to each group. When some prompts are not answered it prints what it has and exits 2; `memforge-detect` keeps those groups and marks duplicates as not checked. `memforge-detect` now allows the duplicate check 1900 seconds per store instead of 120.
+
+### Fixed
+
+- The history walk in `memory-audit` no longer compares a new memory's body with deleted bodies when no result of the comparison could change a finding. Findings are unchanged.
+
 ## [3.1.0] - 2026-12-23
 
 **Minor release. Package 3.1.0 / spec 3.1.0; the folder format is unchanged and no migration runs. One audit rule is looser (see Changed). Everyone who writes or checks a shared store upgrades together: a 3.0.0 `memory-audit` does not honor the new waiver listing, and 3.0.0 `memory-index-gen --check` reports drift on a `MEMORY.md` that 3.1.0 wrote.**

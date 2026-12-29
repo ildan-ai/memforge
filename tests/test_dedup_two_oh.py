@@ -19,6 +19,7 @@ GOLDEN_LINES = [
     "3 | decision_b.md | [feedback] Beta: Beta decision.",
     "4 | detail_c.md | [reference] Gamma: Gamma detail.",
     "5 | restricted_d.md | [project] Delta: [redacted: sensitivity_above_ceiling; not cloud-eligible]",
+    "6 | topic/inner_h.md | [reference] Eta: Eta in a subfolder.",
 ]
 
 
@@ -32,6 +33,7 @@ def test_1x_golden(tmp_path):
         "decision_b.md",
         "detail_c.md",
         "restricted_d.md",
+        "inner_h.md",
     ]
     assert lines == GOLDEN_LINES
 
@@ -86,6 +88,7 @@ def test_unreadable_memory_left_out_even_for_cloud(tmp_path):
             "decision_b.md",
             "detail_c.md",
             "restricted_d.md",
+            "inner_h.md",
         }
 
 
@@ -93,7 +96,7 @@ def test_broken_config_reads_as_1x_and_warns(tmp_path, capsys):
     """A folder with an unreadable spec_version is catalogued as 1.0 form and warns on stderr."""
     folder = make_invalid_config(tmp_path)
     files, _lines, _warnings = dedup.collect_catalog(folder, False, 0)
-    assert len(files) == 5
+    assert len(files) == 6
     assert "warning" in capsys.readouterr().err
 
 

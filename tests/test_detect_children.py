@@ -560,9 +560,8 @@ def test_a_2_0_store_with_memories_only_in_subfolders_is_checked(
     tmp_path: Path, monkeypatch
 ) -> None:
     # index.md and log.md are generated, not memories. A store whose memories sit
-    # in subfolders has none at the top, so the dedup child has nothing to print
-    # as JSON and detect must not count that as a failure.
-    monkeypatch.setenv("MEMFORGE_LOCAL_DISPATCHERS", "true")
+    # in subfolders has none at the top and is still read by the dedup child.
+    monkeypatch.setenv("MEMFORGE_LOCAL_DISPATCHERS", "echo")
     store = tmp_path / "store"
     _config(store, 'spec_version: "2.0.0"\n')
     (store / "index.md").write_text("index\n", encoding="utf-8")
@@ -572,7 +571,7 @@ def test_a_2_0_store_with_memories_only_in_subfolders_is_checked(
 
     rc = detect.main([
         "--path", str(store),
-        "--dispatcher", "true",
+        "--dispatcher", "echo []",
         "--no-lessons",
         "--queue", str(tmp_path / "queue.json"),
     ])

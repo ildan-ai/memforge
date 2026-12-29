@@ -2635,40 +2635,65 @@ class _Graveyard:
         if len(self.entries) > _GRAVE_MAX_ENTRIES:
             del self.entries[0]
 
-    def take(self, body: Optional[str]) -> list[tuple[int, Any, bool]]:
+    def take(
+        self, body: Optional[str], after: Optional[tuple[int, Any, bool]] = None
+    ) -> list[tuple[int, Any, bool]]:
         """The distinct label states, at the highest sensitivity, of the similar
-        deleted or earlier versions of a memory; empty when none is similar.
-        Access labels have no order, so each one at that sensitivity is kept.
-        The entries stay: every later copy is judged against them too."""
+        deleted or earlier versions of a memory, or empty when none is similar.
+        Access labels have no order, so each one at that sensitivity is kept,
+        and with `after` only states that change its label matter, while a
+        similar state that does not matter at a higher rank hides lower ranks
+        that do. The entries stay: every later copy is judged against them too."""
         clipped = self._clip(body or "")
         if len(clipped) < _GRAVE_MIN_BODY:
             return []
-        similar: list[tuple[int, Any, bool]] = []
-        index: Optional[dict[str, list[int]]] = None
-        mine = Counter(clipped)
+        groups: dict[int, list[tuple[str, tuple[int, Any, bool], bool]]] = {}
         for old, state in self.entries:
             if min(len(old), len(clipped)) * 3 < max(len(old), len(clipped)):
                 continue
+            matters = after is None or bool(_label_changes(state, after))
+            groups.setdefault(state[0], []).append((old, state, matters))
+        if not any(matters for entries in groups.values() for _, _, matters in entries):
+            return []
+        index: Optional[dict[str, list[int]]] = None
+        mine = Counter(clipped)
+
+        def is_similar(old: str) -> bool:
+            nonlocal index
             if old == clipped:
-                similar.append(state)
-                continue
+                return True
             # The matcher cannot match more characters than the two texts
             # share, so too few shared characters prove them dissimilar.
             shared = sum((self._histogram(old) & mine).values())
             if 2.0 * shared / (len(old) + len(clipped)) < _GRAVE_SIMILARITY:
-                continue
+                return False
             if index is None:
                 index = _seed_index(clipped)
-            if _similar(old, clipped, index):
-                similar.append(state)
-        if not similar:
-            return []
-        top = max(state[0] for state in similar)
-        found: list[tuple[int, Any, bool]] = []
-        for state in similar:
-            if state[0] == top and state not in found:
-                found.append(state)
-        return found
+            return _similar(old, clipped, index)
+
+        ranks = sorted(groups, reverse=True)
+        for position, rank in enumerate(ranks):
+            entries = groups[rank]
+            lower_matters = any(
+                matters
+                for lower in ranks[position + 1:]
+                for _, _, matters in groups[lower]
+            )
+            if not any(matters for _, _, matters in entries) and not lower_matters:
+                return []
+            found: list[tuple[int, Any, bool]] = []
+            for old, state, matters in entries:
+                if not matters or state in found:
+                    continue
+                if is_similar(old):
+                    found.append(state)
+            if found:
+                return found
+            if lower_matters:
+                for old, state, matters in entries:
+                    if not matters and is_similar(old):
+                        return []
+        return []
 
 
 def _kinds_against(
@@ -2733,15 +2758,15 @@ def _label_findings(
             continue
         old_path = pairs.get(p, p)
         raw_before = _raw_frontmatter_at(repo, parent, old_path)
+        after = _label_state(raw_after)
         befores: list[tuple[int, Any, bool]] = []
         if raw_before:
             befores = [_label_state(raw_before)]
             if graveyard is not None and p in pairs and p not in origin:
                 # Re-created under a new uid: also judged by what the memory had before.
-                befores += graveyard.take(_body_at(repo, sha, p))
+                befores += graveyard.take(_body_at(repo, sha, p), after)
         elif raw_before is None and graveyard is not None and p not in pairs and raw_after:
-            befores = graveyard.take(_body_at(repo, sha, p))
-        after = _label_state(raw_after)
+            befores = graveyard.take(_body_at(repo, sha, p), after)
         for kind, before in _kinds_against(befores, after):
             out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
         if raw_before and graveyard is not None and _label_changes(befores[0], after):
@@ -2866,14 +2891,14 @@ def _merge_label_findings(
             if count != len(parents) or p in held:
                 continue
             after = after_state[p]
-            befores = graveyard.take(_body_at(repo, sha, p))
+            befores = graveyard.take(_body_at(repo, sha, p), after)
             for kind, before in _kinds_against(befores, after):
                 out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
         reported = {(finding[1], finding[2]) for finding in out}
         for p in renamed:
             # Re-created under a new uid: also judged by what the memory had before.
             after = after_state[p]
-            for kind, before in _kinds_against(graveyard.take(_body_at(repo, sha, p)), after):
+            for kind, before in _kinds_against(graveyard.take(_body_at(repo, sha, p), after), after):
                 if (kind, p) not in reported:
                     out.append(("BLOCKER", kind, p, _label_message(kind, before, after)))
     return out
