@@ -389,6 +389,7 @@ def _build_rule_catalog(targets: list[Path]) -> list[str]:
 # ---------- child interpreters ----------
 
 _RECALL_WEAK_MAX_SCORE = 3  # the memory-lint --min-score default: a score at or below it is recall-weak
+_DEDUP_TIMEOUT_S = 1900
 
 # Runs one package module the way `python -m` would, after replacing the
 # child's import path with the one handed over on the command line.
@@ -421,12 +422,17 @@ def _run_module(
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
-def _child_json(module: str, args: list[str], timeout: int, target: Path) -> Optional[list]:
+def _child_json(
+    module: str, args: list[str], timeout: int, target: Path,
+    partial: Optional[list[bool]] = None,
+) -> Optional[list]:
     """Run a child tool and return its JSON list, or None when the child failed.
 
     A child that times out, cannot start, exits non-zero, or prints anything
     but a JSON list has not looked at the folder. The caller treats None as
-    "not checked", never as "nothing found".
+    "not checked", never as "nothing found". When `partial` is not None, an
+    exit status of 2 whose stdout parses as a JSON list appends True to
+    `partial` and returns that list after logging the child's last error line.
     """
     name = module.rsplit(".", 1)[-1]
     try:
@@ -443,6 +449,14 @@ def _child_json(module: str, args: list[str], timeout: int, target: Path) -> Opt
             f"[memforge-detect] {name} failed on {visible(target)}: "
             f"exit {proc.returncode}: {visible(err)}\n"
         )
+        if proc.returncode == 2 and partial is not None:
+            try:
+                parsed = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed, list):
+                partial.append(True)
+                return parsed
         return None
     try:
         parsed = json.loads(proc.stdout)
@@ -554,18 +568,23 @@ def _collect_audit_findings(targets: list[Path], unchecked: Optional[set[str]] =
 
 
 def _holds_no_memory_files(target: Path) -> bool:
-    """True only when the folder lists cleanly and has no top-level .md file besides MEMORY.md."""
+    """True only when the store lists cleanly and holds no memory file dedup would read."""
     # A generated index.md or log.md is not a memory, but only in a 2.0 folder:
     # a 1.x folder may hold a memory with that name. The same rule dedup uses.
     skip_generated = folder_is_2_0(target)
     try:
-        with os.scandir(target) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".md") or entry.name == "MEMORY.md":
-                    continue
-                if skip_generated and is_generated_name(entry.name):
-                    continue
+        for md in walk_md_files(
+            target, skip_dirs=(*ARCHIVE_DIRNAMES, ".memforge", ".git")
+        ):
+            if os.path.isdir(md) or not md.name.endswith(".md"):
                 return False
+            if md.name == "MEMORY.md":
+                continue
+            if md.name == "README.md" and md.parent != target:
+                continue
+            if skip_generated and is_generated_name(md.name):
+                continue
+            return False
     except OSError:
         return False
     return True
@@ -585,15 +604,19 @@ def _collect_dedup_findings(
         # store has nothing to compare and is checked.
         if _holds_no_memory_files(target):
             continue
+        partial: list[bool] = []
         groups = _child_json(
             "memforge.cli.dedup",
             ["--path", str(target), "--dispatcher", dispatcher, "--json"],
-            120,
+            _DEDUP_TIMEOUT_S,
             target,
+            partial=partial,
         )
         if groups is None or not all(isinstance(g, dict) for g in groups):
             _mark_unchecked(unchecked, "duplicates")
             continue
+        if partial:
+            _mark_unchecked(unchecked, "duplicates")
         folder_label = target.name
         for g in groups:
             ids = g.get("ids", [])
@@ -605,6 +628,7 @@ def _collect_dedup_findings(
                 "folder": str(target),
                 "detail": detail,
                 "dup_ids": ids,
+                "dup_files": g.get("files", []),
                 "reason": reason,
             })
     return findings
