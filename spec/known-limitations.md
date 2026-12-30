@@ -8,6 +8,13 @@ It lists what the release does not do and what it has not yet proven, so a deplo
 
 This is not an external audit. The project's own review does not replace independent red-teaming or a third-party penetration test, and neither has been performed.
 
+## Duplicate check (`memory-dedup`)
+
+- **In a long catalog only likely pairs are sent to the model.** Notes are matched locally by the words they share. A pair that shares few words, or whose two notes each have closer matches, is never judged.
+- **A memory withheld from a cloud model is not compared at all.** The output says how many were withheld.
+- **Labels are read from top-level header keys (or the `x-memforge-` keys).** A `sensitivity` or `access` value placed anywhere else, such as under `metadata:`, is not read.
+- **A note or topic folder that cannot be read is left out without a message.**
+
 ## Commit trust: residual risks
 
 These are the residuals of the trust model in `SPEC.md` §"Commit trust (v1.0.0+)". They are not defects. They are the edges of the design.

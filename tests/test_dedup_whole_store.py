@@ -96,19 +96,21 @@ def test_catalog_reads_topic_folders_and_skips_archive_index_and_notes_without_f
     ]
 
 
-def test_a_withheld_note_in_a_topic_folder_is_named_without_its_folder(tmp_path: Path):
+def test_a_withheld_note_in_a_topic_folder_is_left_out_of_a_cloud_catalog(tmp_path: Path):
     store = tmp_path / "store"
     write_note(store, "projectx/secret.md", "sensitive note", sensitivity="restricted")
 
-    _files, lines, _warnings = dedup.collect_catalog(
+    withheld: list[str] = []
+    files, lines, _warnings = dedup.collect_catalog(
         store,
         redact_descriptions=False,
         warn_threshold=0,
         cloud_dispatch=True,
+        withheld=withheld,
     )
-    assert len(lines) == 1
-    assert "secret.md" in lines[0]
-    assert "projectx" not in lines[0]
+    assert files == []
+    assert lines == []
+    assert withheld == ["projectx/secret.md"]
 
 
 def test_every_likely_pair_shares_a_prompt_and_no_prompt_is_over_the_limit():

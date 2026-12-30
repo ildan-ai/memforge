@@ -69,23 +69,21 @@ from memforge.cli._llm_dispatch import is_local_dispatcher  # noqa: E402,F401
 from memforge.recall import _access_labels, _access_ok, _sensitivity_label, _sensitivity_ok  # noqa: E402
 
 # Cloud-egress sensitivity ceiling (dedup-sensitivity-02). Mirrors lint's
-# CLOUD_SENSITIVITY_CEILING and recall's default surfacing posture: only
-# memories at or below `internal` may have their description shipped to a CLOUD
-# dispatcher. A restricted/privileged memory, or one with a restricting `access`
-# label, has its description HARD-redacted regardless of --no-redact-descriptions
-# so a single restricted memory in a mostly-public folder cannot leak. SPEC
-# §"Expected content sensitivity": restricted/privileged content is out-of-bounds
-# for cloud export.
+# CLOUD_SENSITIVITY_CEILING and recall's default surfacing posture: a memory above
+# `internal`, or one with a restricting `access` label, is left out of a CLOUD
+# prompt whole, whatever --no-redact-descriptions says. SPEC §"Expected content
+# sensitivity": restricted/privileged content is out-of-bounds for cloud export.
 CLOUD_SENSITIVITY_CEILING = "internal"
 
 MAX_PROMPT_CHARS = 12000   # one prompt; a local model's context window is small
+MIN_PROMPT_CHARS = 200     # below this an entry is cut until nothing is left to compare
 MAX_DISPATCH_SECONDS = 1500
 MAX_FAILURES_IN_A_ROW = 3
 
 
 def cloud_egress_eligible(fm: dict) -> Optional[str]:
-    """Return None when this memory's description may be shipped to a CLOUD
-    dispatcher, or a machine-readable skip reason when it must not. Reuses
+    """Return None when this memory may be shipped to a CLOUD dispatcher, or a
+    machine-readable skip reason when nothing of it may be. Reuses
     recall._sensitivity_ok / _access_ok so dedup's egress filter is identical to
     recall and lint (no parallel heuristic)."""
     sens = _sensitivity_label(fm.get("sensitivity"))
@@ -120,6 +118,7 @@ def collect_catalog(
     warn_threshold: int,
     cloud_dispatch: bool = False,
     texts: Optional[list[str]] = None,
+    withheld: Optional[list[str]] = None,
 ) -> tuple[list[Path], list[str], list[str]]:
     """Walk the store's .md files, extract name/type/description.
 
@@ -132,14 +131,11 @@ def collect_catalog(
     the dispatch.
 
     Cloud-egress containment (dedup-sensitivity-02): when cloud_dispatch is True,
-    a memory whose `sensitivity` exceeds the ceiling OR which carries a
-    restricting `access` label has its description HARD-redacted regardless of
-    redact_descriptions, so the documented `--no-redact-descriptions
-    --allow-cloud-dispatcher` opt-in pair still cannot exfiltrate a restricted
-    memory's description. Each excluded file is named in the warnings list. Name
-    and type are still shipped (they are not the sensitive payload here; the
-    description body is); only the description is contained. The egress filter
-    mirrors recall._sensitivity_ok / _access_ok exactly.
+    a memory whose `sensitivity` exceeds the ceiling, which carries a restricting
+    `access` label, or whose header is missing or unreadable, is left out whole: no name,
+    type, file name, description or comparison text. Each one is named in the
+    warnings list (local output only) and appended to `withheld` when a list is
+    given. The label filter mirrors recall._sensitivity_ok / _access_ok exactly.
     """
     files: list[Path] = []
     lines: list[str] = []
@@ -168,12 +164,23 @@ def collect_catalog(
         except (OSError, UnicodeDecodeError):
             continue
         fm, _ = parse(text)
-        if nested and not fm:
+        headed = text.lstrip("\ufeff \t\r\n").startswith("---")
+        if nested and not fm and not (cloud_dispatch and headed):
+            continue
+        if cloud_dispatch and not fm:
+            # No header was read, so a label on this file cannot be seen.
+            warnings.append(f"  {rel}: withheld from cloud dispatch (no header could be read)")
+            if withheld is not None:
+                withheld.append(rel)
             continue
         # Resolve 2.0-form frontmatter to 1.0 names; a 1.0-form file is unchanged.
         # An unreadable memory is left out entirely (it never reaches a dispatcher).
         view = memory_view(fm)
         if view.unreadable:
+            if cloud_dispatch:
+                warnings.append(f"  {rel}: withheld from cloud dispatch (access labels conflict)")
+                if withheld is not None:
+                    withheld.append(rel)
             continue
         fm = view.fm
         name = str(fm.get("name", ""))
@@ -186,24 +193,22 @@ def collect_catalog(
         if warn_threshold > 0 and len(desc) > warn_threshold:
             warnings.append(f"  {rel}: description is {len(desc)} chars (>{warn_threshold}); review for sensitive content")
 
-        # Cloud-egress sensitivity/access containment runs BEFORE the redaction
-        # flag, so it cannot be overridden by --no-redact-descriptions.
+        # Cloud-egress containment runs BEFORE the redaction flag, so it cannot be
+        # overridden by --no-redact-descriptions.
         egress_skip = cloud_egress_eligible(fm) if cloud_dispatch else None
         if egress_skip:
-            desc_to_ship = f"[redacted: {egress_skip}; not cloud-eligible]"
-            warnings.append(
-                f"  {rel}: description withheld from cloud dispatch "
-                f"({egress_skip}); sensitivity/access label is above the "
-                f"cloud-egress ceiling"
-            )
-        elif redact_descriptions:
+            warnings.append(f"  {rel}: withheld from cloud dispatch ({egress_skip})")
+            if withheld is not None:
+                withheld.append(rel)
+            continue
+        if redact_descriptions:
             desc_to_ship = "[redacted: pass --no-redact-descriptions to include]"
         else:
             desc_to_ship = desc
 
         idx += 1
         files.append(f)
-        lines.append(f"{idx} | {f.name if egress_skip else rel} | [{type_}] {name}: {desc_to_ship}")
+        lines.append(f"{idx} | {rel} | [{type_}] {name}: {desc_to_ship}")
         if texts is not None:
             texts.append(f"{name} {desc} {f.stem}")
 
@@ -328,7 +333,8 @@ content. See SPEC.md §sensitivity-and-redaction.
                         help="Command that reads prompt on stdin, prints response on stdout")
     parser.add_argument("--allow-cloud-dispatcher", action="store_true",
                         help="OPT-IN: allow cloud-tier LLM dispatchers (default: refuse). "
-                             "Only enable when catalog is confirmed sensitive-content-free.")
+                             "Restricted, privileged and access-labelled memories are never "
+                             "sent to one.")
     parser.add_argument("--no-redact-descriptions", action="store_true",
                         help="OPT-IN: send description bodies to the LLM (default: redact). "
                              "Only enable when descriptions are confirmed PII/credential-free.")
@@ -344,6 +350,8 @@ content. See SPEC.md §sensitivity-and-redaction.
     parser.add_argument("--json", action="store_true",
                         help="Print the raw JSON verdict from the LLM")
     args = parser.parse_args()
+    if args.max_prompt_chars < MIN_PROMPT_CHARS:
+        parser.error(f"--max-prompt-chars must be at least {MIN_PROMPT_CHARS}")
 
     target: Path = args.path.expanduser().resolve()
     err = access_error(target)
@@ -382,19 +390,31 @@ content. See SPEC.md §sensitivity-and-redaction.
     cloud_dispatch = args.allow_cloud_dispatcher and not is_local_dispatcher(dispatcher)
 
     texts: list[str] = []
+    withheld: list[str] = []
     files, catalog_lines, warnings = collect_catalog(
         target,
         redact_descriptions=redact,
         warn_threshold=args.description_warn_threshold,
         cloud_dispatch=cloud_dispatch,
         texts=texts,
+        withheld=withheld,
     )
+    note = f"{len(withheld)} withheld from the cloud model and not compared" if withheld else ""
+    if note:
+        sys.stderr.write(f"  {note}\n")
     if not files:
-        print(f"No memory files found in {target}")
+        for w in warnings:
+            sys.stderr.write(w + "\n")
+        if not note:
+            print(f"No memory files found in {target}")
+        elif args.json:
+            print("[]")
+        else:
+            print(f"Nothing was sent: {note}.")
         return 0
 
     if warnings:
-        sys.stderr.write("⚠ description-length warnings (review before dispatch):\n")
+        sys.stderr.write("⚠ warnings (review before dispatch):\n")
         for w in warnings:
             sys.stderr.write(w + "\n")
         sys.stderr.write("\n")
@@ -466,6 +486,8 @@ content. See SPEC.md §sensitivity-and-redaction.
         print(json.dumps(groups, indent=2))
         return 2 if failed > 0 else 0
 
+    if note:
+        print(f"{note}.")
     if not groups:
         if failed == 0 and whole:
             print(f"No near-duplicates flagged across {len(files)} entries.")
