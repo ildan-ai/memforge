@@ -26,10 +26,43 @@ What a 3.0 tool prints on a store a 2.0.x tool wrote: the audit passes (it reads
 
 ## Steps
 
-1. Upgrade the package everywhere: `pip install --upgrade ildan-memforge`.
-2. Run `memory-audit --strict --path <store>` on a full clone. In CI, fetch the whole history first (for GitHub Actions, `fetch-depth: 0` on the checkout step): in a shallow clone the audit judges only the commits it has and prints a warning that does not fail `--strict`. The audit now judges every commit reachable from HEAD, whatever its date. If it lists an old finding, read [Upgrading: audit judges every commit](./audit-every-commit.md) and record the baseline there. A 1.x store with an old finding stays on 1.x (`audit_blocker`) until you do.
-3. Run `memory-index-gen --path <store>` once and commit the result, so `--check` passes.
-4. Run `memory-audit --strict --path <store>` and `memory-dlp-scan --memory-folders --strict` again.
+Installing the package does not run the audit or touch a store. What can fail afterwards is `memory-audit --strict`, and with it a CI job that runs it or the migration of a 1.x store (`audit_blocker`). Do all of these in order: stopping after the baseline can leave a store blocked.
+
+1. Upgrade the package everywhere to the current release: `pip install --upgrade ildan-memforge`. Step 5 needs 3.1.0 or later.
+2. Run `memory-audit --strict --path <store>` on a full clone. In CI, fetch the whole history first (for GitHub Actions, `fetch-depth: 0` on the checkout step): in a shallow clone the audit judges only the commits it has and prints a warning that does not fail `--strict`. The audit now judges every commit reachable from HEAD, whatever its date, so a store that passed on 2.x can newly fail because of findings in old history, including an old waiver file edit that the baseline does not accept.
+3. Fix the findings about files, listed [below](#findings-about-files). Then run `memory-index-gen --path <store>` once and commit the result, so `--check` passes.
+4. Record the baseline for old findings about commits. Take the full id from `git rev-parse HEAD` and put it in `.memforge/audit-waivers.yaml` as `waived_through`.
+5. For every `waiver edit` finding, add the full id of the commit it names (`git rev-parse <id>`) under `waived_commits` in the same file. `waived_through` does not accept these. A `sensitivity lowering` or `access label change` you accept goes there too.
+6. Commit the waiver file alone, with the subject `memforge: waiver`.
+7. Run `memory-audit --strict --path <store>` and `memory-dlp-scan --memory-folders --strict` again.
+
+The file from steps 4 and 5, with each key written once:
+
+```yaml
+waived_through: "0123456789abcdef0123456789abcdef01234567"
+waived_commits:
+  - "89abcdef0123456789abcdef0123456789abcdef"
+```
+
+```bash
+git add .memforge/audit-waivers.yaml
+git commit -s -m "memforge: waiver" -- .memforge/audit-waivers.yaml
+```
+
+What these two lines accept, and what they never accept, is in [Upgrading: audit judges every commit](./audit-every-commit.md). Read each finding before you accept it.
+
+## Findings about files
+
+These are not caused by the upgrade: a store that has them already failed `--strict` on 2.0.3. They are about files as they are now, so a waiver does not clear them. Fix the file and commit it.
+
+| The audit prints | Fix |
+| --- | --- |
+| `invalid status value '...'` | If the value is `stable`, `draft` or `deprecated`, the plain `status` key is right and `x-memforge-status` is missing. Add it: `active` for `stable`, `proposed` or `gated` for `draft`, and `superseded`, `dropped` or `archived` for `deprecated`. For any other value, replace it with one of those six words. To supersede a memory that has a `decision_topic`, use `memforge-resolve`. |
+| `label_mirror_mismatch: x-memforge-sensitivity absent, bare sensitivity present` | Add `x-memforge-sensitivity` with the same value as `sensitivity`. |
+| `label_mirror_mismatch: bare access present, x-memforge-access absent` | Add `x-memforge-access` with the same value as `access`. |
+| `label_mirror_mismatch` naming the other key as absent, or two values that differ | Decide which value is right, then write it under both keys. |
+| `Rollup README incomplete: <topic>/README.md has no pointer to ...` | In that `README.md`, add one link line for each file named: `- [title](file.md)`. |
+| `<topic>/MEMORY.md: no frontmatter block` | If it is only a generated list of links, remove it. If someone wrote notes in it, move them into a memory file first. |
 
 ## What else changed in what is written
 

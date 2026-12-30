@@ -6,17 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 The version number tracked here is the **package / tooling** version. The on-disk **spec version** (used in memory frontmatter and folder-index files) is tracked separately at `spec/VERSION` and follows its own SemVer track. A package release MAY include a spec bump; a spec bump MAY ship in a patch release.
 
-## [Unreleased]
+## [3.1.1] - 2026-12-29
+
+**Patch release. Package 3.1.1; the spec stays 3.1.0, the folder format is unchanged and no migration runs. The weekly checks do less repeated work, and the duplicate check reads topic folders. With a cloud model it now sends nothing of a restricted memory. 3.1.0 sent its name, type and file name (see Security).**
+
+### Security
+
+- With `--allow-cloud-dispatcher`, `memory-dedup` sends nothing of a `restricted`, `privileged` or access-restricted memory to the cloud model, in a topic folder or at the top level. 3.1.0 withheld its description and sent its name, type and file name, although the architecture documents said the memory was withheld. A file whose header is missing or cannot be read is withheld too. The output says how many were withheld; they are not compared.
 
 ### Changed
 
-- `memory-dedup` reads topic subfolders, not only top-level files. It skips `archive/`, `.archive/`, `.memforge/`, `.git/`, `MEMORY.md`, a subfolder `README.md` and a subfolder file with no frontmatter. A file in a subfolder is named by its relative path; a description withheld from a cloud model is sent with the file name only, without the folder. Item ids for duplicate findings in the `memforge-detect` queue change.
+- `memory-dedup` reads topic subfolders, not only top-level files. It skips `archive/`, `.archive/`, `.memforge/`, `.git/`, `MEMORY.md`, a subfolder `README.md` and a subfolder file with no frontmatter. A file in a subfolder is named by its relative path. Item ids for duplicate findings in the `memforge-detect` queue change.
+- `--max-prompt-chars` below 200 is refused with exit 2.
 - A catalog longer than `--max-prompt-chars` (default 12000) is sent in several prompts. Notes are compared locally by the words they share, and only likely pairs are sent. **A pair that shares few words, or whose two notes each have closer matches, is not sent to the model and is not reported.** A catalog that fits in one prompt is sent whole, as before.
 - `memory-dedup --json` adds `files` to each group. When some prompts are not answered it prints what it has and exits 2; `memforge-detect` keeps those groups and marks duplicates as not checked. `memforge-detect` now allows the duplicate check 1900 seconds per store instead of 120.
 
 ### Fixed
 
 - The history walk in `memory-audit` no longer compares a new memory's body with deleted bodies when no result of the comparison could change a finding. Findings are unchanged.
+
+### Known limits
+
+- `memory-dedup` leaves out a note or a topic folder it cannot read, without naming it, and can exit 0.
+- Labels are read from a memory's top-level header keys (or the `x-memforge-` keys). A `sensitivity` or `access` value placed anywhere else, such as under `metadata:`, is not read.
+
+### Spec compatibility
+
+No spec change. Spec 3.1.0, package 3.1.1. Every store that works with 3.1.0 works with 3.1.1, and no store needs a config edit.
+
+### Upgrading from 2.x
+
+Installing the package does not run the audit or touch a store. What can fail afterwards is `memory-audit --strict`, and with it a CI job that runs it or the migration of a 1.x store. The audit changes nothing unless you pass `--fix` or `--add-defaults`.
+
+- A store that passes `--strict` on 2.x can newly fail on 3.x because of old history findings: 3.x judges every commit, 2.x judged the last 30 days.
+- Findings about files are not caused by the upgrade. A store that has them already failed `--strict` on 2.0.3.
+- A `waived_through` line does not accept a `waiver edit` finding (a commit that changed the waiver file under another subject). Each needs its full commit id under `waived_commits`. If you only record the baseline, the audit still fails.
+
+Follow the steps in [Upgrading to MemForge 3](./docs/upgrading-to-3.0.md#steps) in order.
+
+### Pre-ship review
+
+- Before the history walk and topic folder change merged, a critic and a code review read it and their major points were fixed.
+- For this release a threat-model review read the source changes since 3.1.0. It found the cloud disclosure described under Security, which is fixed here with tests that failed on the earlier code. An architecture review, a code review and a critic then read that fix.
 
 ## [3.1.0] - 2026-12-23
 

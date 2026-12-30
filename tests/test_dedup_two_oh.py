@@ -14,25 +14,21 @@ from memforge.frontmatter import parse, render
 from tests._two_oh import make_invalid_config, make_pair
 
 GOLDEN_LINES = [
-    "1 | access_e.md | [project] Epsilon: [redacted: access_restricted; not cloud-eligible]",
-    "2 | decision_a.md | [feedback] Alpha: Alpha decision.",
-    "3 | decision_b.md | [feedback] Beta: Beta decision.",
-    "4 | detail_c.md | [reference] Gamma: Gamma detail.",
-    "5 | restricted_d.md | [project] Delta: [redacted: sensitivity_above_ceiling; not cloud-eligible]",
-    "6 | topic/inner_h.md | [reference] Eta: Eta in a subfolder.",
+    "1 | decision_a.md | [feedback] Alpha: Alpha decision.",
+    "2 | decision_b.md | [feedback] Beta: Beta decision.",
+    "3 | detail_c.md | [reference] Gamma: Gamma detail.",
+    "4 | topic/inner_h.md | [reference] Eta: Eta in a subfolder.",
 ]
 
 
 def test_1x_golden(tmp_path):
-    """A 1.0-form folder catalogues the five memories with redacted descriptions under cloud dispatch."""
+    """Under cloud dispatch a 1.0-form folder leaves out its restricted and access-labelled memories."""
     pair = make_pair(tmp_path)
     files, lines, _warnings = dedup.collect_catalog(pair.one, False, 0, True)
     assert [p.name for p in files] == [
-        "access_e.md",
         "decision_a.md",
         "decision_b.md",
         "detail_c.md",
-        "restricted_d.md",
         "inner_h.md",
     ]
     assert lines == GOLDEN_LINES
@@ -87,9 +83,8 @@ def test_unreadable_memory_left_out_even_for_cloud(tmp_path):
             "decision_a.md",
             "decision_b.md",
             "detail_c.md",
-            "restricted_d.md",
             "inner_h.md",
-        }
+        } | (set() if cloud else {"restricted_d.md"})
 
 
 def test_broken_config_reads_as_1x_and_warns(tmp_path, capsys):

@@ -1,6 +1,6 @@
 # MemForge Architecture Overview
 
-Version: 3.1.0. Describes the package as built. The `gpg` and `keyless` commit-trust modes are specified and refused by the package until their proofs pass.
+Version: 3.1.1. Describes the package as built. The `gpg` and `keyless` commit-trust modes are specified and refused by the package until their proofs pass.
 
 ## 1. High-level architecture
 
@@ -183,7 +183,7 @@ These labels are filters on output the user generates. They are not access contr
 | Teammates with read access to the remote | The same as the host | Remote to their clones | In their clones, indefinitely |
 | The repository that holds a generated `AGENTS.md` | Descriptions of memories at or below `--max-sensitivity`, bodies of pinned `public` memories, and the text of that repository's own `CLAUDE.md`; nothing from the home folder | `agents-md-gen` to `<cwd>/AGENTS.md`, then wherever that repository is pushed | Per that repository's host |
 | Whoever receives an export | The bundle `memforge export --okf` wrote: only memories within the tier, only the allowlisted fields, with everything left out withheld. The guarantee rests on labels: a memory more sensitive than its label can be exported | The user copies or publishes the export folder | Per the receiver |
-| Operator-supplied LLM dispatcher | `memory-dedup`: file names, names and types, plus descriptions only with `--no-redact-descriptions`; `memory-lint`: name, tags and description of each weak memory, and its body only with `--allow-cloud-body`; `memforge-detect`: lessons text and the rule catalog, to a local dispatcher only | Tool to the dispatcher command on stdin | Per the dispatcher's provider; a local runner keeps nothing off the machine |
+| Operator-supplied LLM dispatcher | `memory-dedup`: paths inside the store, names and types, plus descriptions only with `--no-redact-descriptions`, and nothing of a memory SC-36 withholds; `memory-lint`: name, tags and description of each weak memory, and its body only with `--allow-cloud-body`; `memforge-detect`: lessons text and the rule catalog, to a local dispatcher only | Tool to the dispatcher command on stdin | Per the dispatcher's provider; a local runner keeps nothing off the machine |
 | PyPI | The sdist and wheel | `release.yml` to PyPI | Published files cannot be overwritten |
 | GitHub | The tag, the sdist, wheel, SBOM and architecture PDF on the release page, their sha256 in the release notes, and the build provenance attestation | `release.yml` to GitHub | Per the repository's settings |
 | Sigstore | The attestation's signing request: the digests of the attested files and the identity of the `attest` job's run | `actions/attest-build-provenance` to Sigstore | Per Sigstore's terms |
