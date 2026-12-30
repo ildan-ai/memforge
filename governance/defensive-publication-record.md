@@ -104,6 +104,21 @@ This file tracks MemForge's defensive-publication artifacts: the citable archiva
   - Commit-level (the v0.9.0 tagged commit): `swh:1:rev:77cd8e56bc071f2fabec2f4755584522e9d440a5`.
   - Snapshot-level: `swh:1:snp:2e10f18a55af6293d124ae85daf7b9b962155349`.
 
+### v3.1.1
+
+- **Zenodo DOI:** [10.5281/zenodo.25776396](https://doi.org/10.5281/zenodo.25776396) (new version under the same concept DOI 10.5281/zenodo.20113963).
+- **Minted:** 2026-12-30
+- **Resource type:** Publication / Technical note
+- **License:** Apache-2.0.
+- **Bundle contents:** SPEC.md (spec version 3.1.0); VERSION; taxonomy.yaml; known-limitations.md (living-doc snapshot at v3.1.1); CHANGELOG.md (history through v3.1.1); LICENSE; README.md; full examples/ tree. 14 files, built from the tagged commit's tree.
+- **Bundle SHA-256:** `7b5b303d047f9e902f2030c823794fd9f2d4a0c10f1cafce8caf229c86dd38c3`
+- **Bundle MD5 (verified against Zenodo's published checksum):** `15a822a0ff169752ef11d957fe996bdc`
+- **PyPI artifacts:** wheel sha256 `749151d94ea7b3287255be35178533165eb3eec8a54425c85db4aec86140ce4d`; sdist sha256 `3c05fd2eef1da7b9abe92d0d8d01240e999f119b6db5c1ecb60d3074a09e4b83`.
+- **Maintainer note:** anchors the v3.1.1 patch release, package 3.1.1 and spec 3.1.0. With a cloud model, `memory-dedup` sends nothing of a restricted, privileged or access-restricted memory.
+- **Software Heritage SWHID:** the two identifiers below are computed from the git tag and commit objects. The snapshot identifier is added when a crawl that holds the tag is confirmed.
+  - Release-level (the v3.1.1 tag): `swh:1:rel:c46c1970fa21451bd2d9d7b50212ce27a29276a1`.
+  - Commit-level (the v3.1.1 tagged commit): `swh:1:rev:3e99a03a4001899cd803657dbfbf91168a561294`.
+
 ### v3.1.0
 
 - **Zenodo DOI:** [10.5281/zenodo.25574125](https://doi.org/10.5281/zenodo.25574125) (new version under the same concept DOI 10.5281/zenodo.20113963).
@@ -373,7 +388,7 @@ These two patch releases on the 1.0.x line were not deposited on Zenodo. A depos
 | 2.0.3   | v2.0.3 | 2026-12-18          | Patch (package), spec unchanged at 2.0.0, cut from v2.0.2 on `release/2.0.x`: one security fix and nothing else. A store folder's own git config can no longer start a program when MemForge reads the store; a commit MemForge makes takes its signing program from the user's own git config only; the fetch of `memforge sync` takes only the remote URL from the store. No migration. The audit fixes of 3.0.0 are not in it. Signed GitHub release tag (GitHub-verified); Zenodo deposit v2.0.3 (DOI 10.5281/zenodo.25397376; concept 10.5281/zenodo.20113963). SWHID `swh:1:rel:eb1d9f559c28bff7f4639f1b8363630b9e6a58dc` / `swh:1:rev:641eed3f096b8287cb208205b74e71bd7b407dcb` / `swh:1:snp:069a93e40e6cc607c83ed205683dd90b9b778081` (save-code-now request 2777963, 2026-12-18, triggered AFTER the tag push so the snapshot contains v2.0.3, visit_status=full, all three confirmed to resolve). |
 | 3.0.0   | v3.0.0 | 2026-12-18          | Major (package and spec, 2.0.0 -> 3.0.0; the folder format stays 2.0.0, no migration): `memory-audit` judges every commit reachable from HEAD, not the last 30 days; `waived_through` accepts old findings once and replaces `superseded_transition_waived_before`; several crafted histories that made the audit report a clean store are BLOCKERs; carries the 2.0.3 security fix; store text in a generated `MEMORY.md` is escaped so that it does not become a live link or a raw tag; `memforge sync` refuses a linked work tree and a commit object over 1 MiB on the verified range. Fixes issues 100, 105, 109, 110, 115, 116, 117, 121 and 133. A three-lane red team, a release panel, package QA on macOS, Linux and Windows, and scrub ran before the tag. Signed GitHub release tag (GitHub-verified); Zenodo deposit v3.0.0 (DOI 10.5281/zenodo.25401759; concept 10.5281/zenodo.20113963). SWHID `swh:1:rel:98c97791c0d37faf211df81e058beea0edd9302e` / `swh:1:rev:7c4b11585ab3fac05fd2c7afaaaca2a95954616a` / `swh:1:snp:2406929d4c19bd8c834cfc1de093ff67d2a337de` (save-code-now request 2778595, 2026-12-19, triggered AFTER the tag push so the snapshot contains v3.0.0, visit_status=full, all three confirmed to resolve). |
 | 3.1.0   | v3.1.0 | 2026-12-23     | Minor (package and spec, 3.0.0 -> 3.1.0; the folder format stays 2.0.0, no migration): `memory-rollup` works on a 2.0 store and gains `add` and `sweep`; `MEMORY.md` is shorter; `memory-link-rewriter` and `memory-rollup` write links with forward slashes on Windows; a waiver-file change under another commit subject can be accepted by listing that commit's full id in `waived_commits`, with a WARN on every run; a README that `memory-rollup` creates is marked `do_not_inject`; a rollup no longer overwrites a note named `readme.md` on a file system that ignores case. Signed GitHub release tag (GitHub-verified); Zenodo deposit v3.1.0 (DOI 10.5281/zenodo.25574125; concept 10.5281/zenodo.20113963). |
-| 3.1.1   | v3.1.1 | *(pending tag)*     | Patch (package), spec unchanged at 3.1.0: `memory-dedup` sends nothing of a restricted memory to a cloud model, reads topic folders and splits a long catalog into several prompts of likely pairs; the history walk in `memory-audit` skips comparisons that cannot change a finding, with unchanged findings. |
+| 3.1.1   | v3.1.1 | 2026-12-30     | Patch (package), spec unchanged at 3.1.0: `memory-dedup` sends nothing of a restricted memory to a cloud model, reads topic folders and splits a long catalog into several prompts of likely pairs; the history walk in `memory-audit` skips comparisons that cannot change a finding, with unchanged findings. Signed GitHub release tag (GitHub-verified); Zenodo deposit v3.1.1 (DOI 10.5281/zenodo.25776396; concept 10.5281/zenodo.20113963). |
 
 The continuous-prior-art commitment: every spec-bumping commit is tagged with semver; every tag has a corresponding GitHub release; release notes name the substantive additions. Each commit is timestamped + indexed by GitHub + walkable by examiner prior-art search tools.
 
